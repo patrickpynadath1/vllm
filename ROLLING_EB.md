@@ -23,5 +23,6 @@ and benchmarks have completed. H100 end-to-end validation and tuning remain
 outstanding; canceled Modal attempts are not completed H100 results.
 
 This is a research fork, not an upstream contribution. The initial changes were
-AI-assisted and are byte-identical to the evaluated source patch. Cross-project
-reference tests remain in the eval repository to use its PyTorch oracle.
+AI-assisted and preserve the evaluated patch's algorithm, with config field
+documentation, type narrowing, and vLLM-compatible Triton imports added during
+migration. Cross-project reference tests remain in the eval repository to use its PyTorch oracle.
