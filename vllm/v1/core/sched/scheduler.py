@@ -602,6 +602,17 @@ class Scheduler(SchedulerInterface):
                 - self.num_sampled_tokens_per_step,
             )
 
+            diffusion = self.vllm_config.diffusion_config
+            if (
+                diffusion is not None
+                and diffusion.sampler != "default"
+                and request.spec_token_ids
+                and num_new_tokens < diffusion.canvas_length
+            ):
+                # A rolling pass cannot be split: suffix visibility depends on B.
+                req_index += 1
+                continue
+
             # Apply Mamba alignment before encoder caps.
             if self.need_mamba_block_aligned_split:
                 num_new_tokens = self._mamba_block_aligned_split(

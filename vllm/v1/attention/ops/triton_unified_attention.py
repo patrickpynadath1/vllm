@@ -218,6 +218,14 @@ def kernel_unified_attention(
     USE_CAUSAL: tl.constexpr,  # bool
     USE_PER_SEQ_CAUSAL: tl.constexpr,  # bool
     per_seq_causal_ptr,  # [num_seqs] bool, or None
+    encode_prefix_ptr,
+    current_key_ptr,
+    current_value_ptr,
+    current_k_stride_0: tl.constexpr,
+    current_k_stride_1: tl.constexpr,
+    current_v_stride_0: tl.constexpr,
+    current_v_stride_1: tl.constexpr,
+    ROLLING: tl.constexpr,
     USE_MM_PREFIX: tl.constexpr,  # bool
     MAX_MM_RANGES: tl.constexpr,  # int
     mm_prefix_range_ptr,
@@ -416,16 +424,40 @@ def kernel_unified_attention(
         CHUNK_SIZE,
     )
 
+    if ROLLING:
+        encode_prefix = tl.load(encode_prefix_ptr + seq_idx)
+        qlo = q_block_local_idx * BLOCK_Q
+        qhi = tl.minimum(
+            qlo + (BLOCK_M - 1) // num_queries_per_kv, cur_batch_query_len - 1
+        )
+        has_suffix = qhi >= encode_prefix
+        max_seq_prefix_len = tl.where(has_suffix, seq_len, context_len + qhi + 1)
+        first_key = 0
+        if SLIDING_WINDOW > 0:
+            first_key = tl.maximum(
+                0, context_len + tl.minimum(qlo, encode_prefix) - SLIDING_WINDOW + 1
+            )
+        loop_lo = first_key // TILE_SIZE
+        loop_hi = cdiv_fn(max_seq_prefix_len, TILE_SIZE)
+        if IS_3D:
+            loop_lo = tl.maximum(loop_lo, segm_idx * tiles_per_segment)
+            loop_hi = tl.minimum(loop_hi, (segm_idx + 1) * tiles_per_segment)
+
     # iterate through tiles (now limited to the sliding window range)
     for j in range(loop_lo, loop_hi):
         seq_offset = j * TILE_SIZE + offs_t
         tile_mask = seq_offset < max_seq_prefix_len
 
+        cache_mask = tile_mask
+        if ROLLING:
+            cache_mask = cache_mask & (seq_offset < context_len)
         physical_block_idx = tl.load(
-            block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
+            block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE,
+            mask=cache_mask,
+            other=0,
         ).to(tl.int64)
 
-        if USE_TD:
+        if USE_TD and not ROLLING:
             # All TILE_SIZE slots within a single KV tile map to one
             # physical block (guaranteed by ``BLOCK_SIZE % TILE_SIZE == 0``
             # from the static_assert above), so load the block index as
@@ -477,15 +509,38 @@ def kernel_unified_attention(
                 + offs_d[:, None] * stride_k_cache_3
                 + (seq_offset % BLOCK_SIZE)[None, :] * stride_k_cache_1
             )
+            k_ptrs = key_cache_ptr + k_offset
+            v_ptrs = value_cache_ptr + v_offset
+            if ROLLING:
+                # Choose one source per key before loading so pipelining does
+                # not allocate separate cached and temporary K/V buffers.
+                current_pos = cur_batch_in_all_start_index + seq_offset - context_len
+                live = seq_offset >= context_len
+                k_ptrs = tl.where(
+                    live[None, :],
+                    current_key_ptr
+                    + current_pos[None, :] * current_k_stride_0
+                    + kv_head_idx * current_k_stride_1
+                    + offs_d[:, None],
+                    k_ptrs,
+                )
+                v_ptrs = tl.where(
+                    live[:, None],
+                    current_value_ptr
+                    + current_pos[:, None] * current_v_stride_0
+                    + kv_head_idx * current_v_stride_1
+                    + offs_d[None, :],
+                    v_ptrs,
+                )
             # K : (HEAD_SIZE, TILE_SIZE)
             K_load = tl.load(
-                key_cache_ptr + k_offset,
+                k_ptrs,
                 mask=dim_mask[:, None] & tile_mask[None, :],
                 other=0.0,
             )
             # V : (TILE_SIZE, HEAD_SIZE)
             V_load = tl.load(
-                value_cache_ptr + v_offset,
+                v_ptrs,
                 mask=dim_mask[None, :] & tile_mask[:, None],
                 other=0.0,
             )
@@ -532,6 +587,18 @@ def kernel_unified_attention(
             MM_PREFIX_CLAMP_SW,
         )
 
+        if ROLLING:
+            prefix_row = query_pos[:, None] < encode_prefix
+            prefix_allowed = seq_offset[None, :] <= query_abs_pos
+            suffix_allowed = seq_offset[None, :] < seq_len
+            if SLIDING_WINDOW > 0:
+                prefix_allowed &= seq_offset[None, :] > query_abs_pos - SLIDING_WINDOW
+                suffix_allowed &= (
+                    seq_offset[None, :]
+                    >= context_len + encode_prefix - SLIDING_WINDOW + 1
+                )
+            seq_mask = tl.where(prefix_row, prefix_allowed, suffix_allowed)
+
         # S : (BLOCK_M, TILE_SIZE)
         S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
         if USE_PER_TOKEN_HEAD_SCALES:
@@ -561,7 +628,11 @@ def kernel_unified_attention(
         M, L, P, alpha = softmax_step(S, M, L)
         acc = acc * alpha[:, None]
 
-        if SLIDING_WINDOW:
+        if SLIDING_WINDOW and ROLLING:
+            # Tiles can overlap evicted pages below every row's visible range.
+            # A zero probability does not suppress NaN values in the dot product.
+            V = tl.where(seq_offset[:, None] >= first_key, V, 0.0)
+        elif SLIDING_WINDOW:
             qpos_lo = q_block_local_idx * BLOCK_Q
             dist = context_len + qpos_lo - seq_offset[:, None]
             if USE_PER_SEQ_CAUSAL:
@@ -847,7 +918,16 @@ def unified_attention(
     # Gemma4: clamp mm_prefix bidirectional ranges by the sliding window.
     # Default False keeps the original behavior for every other model.
     mm_prefix_clamp_sliding_window: bool = False,
+    encode_prefix_len: torch.Tensor | None = None,
+    current_key: torch.Tensor | None = None,
+    current_value: torch.Tensor | None = None,
 ):
+    if encode_prefix_len is not None:
+        assert current_key is not None and current_value is not None
+        assert kv_quant_mode == KVQuantMode.NONE
+        assert alibi_slopes is None and mm_prefix_range is None
+        assert rswa_window is None and chunk_lookback == -1
+        use_td = False
     # Resolve causal: bool or per-seq tensor.
     use_per_seq_causal = isinstance(causal, torch.Tensor)
     use_causal = bool(causal) if not use_per_seq_causal else True
@@ -953,6 +1033,17 @@ def unified_attention(
         BLOCK_Q = BLOCK_M // num_queries_per_kv
         launch_num_warps = 8
         launch_num_stages = 2
+
+    if encode_prefix_len is not None:
+        # Sliding attention benchmarks faster with one stage on A6000.
+        launch_num_stages = 1
+        if head_size == 512 and current_platform.is_device_capability(86):
+            launch_num_warps = 16
+            if window_size[0] < 0:
+                # Match stock's pipeline depth and warp count. Four warps
+                # improve measured throughput despite register spills.
+                launch_num_stages = 3
+                launch_num_warps = 4
 
     # Ideally we would launch with kernel with:
     # \sum_i[ceil(query_len[i] / BLOCK_Q)] blocks.
@@ -1129,6 +1220,14 @@ def unified_attention(
         USE_CAUSAL=use_causal,
         USE_PER_SEQ_CAUSAL=use_per_seq_causal,
         per_seq_causal_ptr=per_seq_causal_ptr,
+        encode_prefix_ptr=encode_prefix_len,
+        current_key_ptr=current_key,
+        current_value_ptr=current_value,
+        current_k_stride_0=current_key.stride(0) if current_key is not None else 0,
+        current_k_stride_1=current_key.stride(1) if current_key is not None else 0,
+        current_v_stride_0=current_value.stride(0) if current_value is not None else 0,
+        current_v_stride_1=current_value.stride(1) if current_value is not None else 0,
+        ROLLING=encode_prefix_len is not None,
         USE_MM_PREFIX=use_mm_prefix,
         MAX_MM_RANGES=max_mm_ranges,
         mm_prefix_range_ptr=mm_prefix_range,

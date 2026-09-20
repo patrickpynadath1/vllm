@@ -680,6 +680,13 @@ class DiffusionGemmaRequestStates:
         self.stability_threshold = stability_threshold
         self.device = device
 
+        self.encode_prefix_len = torch.zeros(
+            max_num_reqs, dtype=torch.int32, device=device
+        )
+        self.rolling_accepted = torch.zeros(
+            max_num_reqs, canvas_length, dtype=torch.bool, device=device
+        )
+        self.self_conditioning_valid = torch.zeros_like(self.rolling_accepted)
         self.is_encoder_phase = torch.zeros(
             max_num_reqs, dtype=torch.bool, device=device
         )
@@ -747,6 +754,9 @@ class DiffusionGemmaRequestStates:
         )
 
     def add_request(self, slot_idx: int) -> None:
+        self.encode_prefix_len[slot_idx] = 0
+        self.rolling_accepted[slot_idx] = False
+        self.self_conditioning_valid[slot_idx] = False
         self.is_encoder_phase[slot_idx].fill_(True)
         self.init_canvas(async_tensor_h2d([slot_idx], device=self.device))
         self.step[slot_idx].fill_(0)
@@ -785,6 +795,32 @@ class DiffusionGemmaModelState(ModelState):
 
         diffusion_config = vllm_config.diffusion_config
         canvas_length = diffusion_config.canvas_length if diffusion_config else 32
+        self.rolling = (
+            diffusion_config is not None and diffusion_config.sampler != "default"
+        )
+        if self.rolling:
+            assert diffusion_config is not None
+            if diffusion_config.rolling_gpu_rng and (
+                diffusion_config.rolling_sampler_impl != "fused"
+            ):
+                raise ValueError("GPU rolling RNG requires the fused sampler")
+            if (
+                diffusion_config.rolling_sampler_cudagraphs
+                and not diffusion_config.rolling_gpu_rng
+            ):
+                raise ValueError("Sampler CUDA graphs require rolling_gpu_rng=True")
+            if diffusion_config.min_shift > canvas_length:
+                raise ValueError("min_shift exceeds canvas_length")
+            if vllm_config.scheduler_config.max_num_batched_tokens < canvas_length:
+                raise ValueError("Rolling EB requires a token batch budget >= B")
+            if getattr(self.model_config.hf_text_config, "num_kv_shared_layers", 0):
+                raise ValueError("Rolling EB does not support shared-KV layers")
+            if vllm_config.cache_config.cache_dtype not in (
+                "auto",
+                "bfloat16",
+                "float16",
+            ):
+                raise ValueError("Rolling EB requires unquantized KV")
 
         text_config = self.model_config.hf_text_config
         self.gen_config = self.model_config.try_get_generation_config()
@@ -809,6 +845,9 @@ class DiffusionGemmaModelState(ModelState):
         # so FULL CUDA graph replay sees the latest values.
         self._causal_buf = torch.zeros(
             self.max_num_reqs, dtype=torch.bool, device=device
+        )
+        self._encode_prefix_buf = torch.zeros(
+            self.max_num_reqs, dtype=torch.int32, device=device
         )
 
         # Persistent inputs_embeds buffer — required so FULL CUDA graph
@@ -867,6 +906,19 @@ class DiffusionGemmaModelState(ModelState):
         self.diffusion_states.add_request(req_index)
         if not new_req_data.req_id.startswith("_warmup_"):
             prompt_len = len(new_req_data.prompt_token_ids)
+            if self.rolling and new_req_data.sampling_params.logprobs is not None:
+                raise ValueError("Rolling EB does not yet return token logprobs")
+            if (
+                self.rolling
+                and prompt_len
+                + new_req_data.sampling_params.max_tokens
+                + self.diffusion_states.canvas_length
+                > self.max_model_len
+            ):
+                raise ValueError(
+                    "Rolling EB requires max_model_len >= "
+                    "prompt length + output budget + B"
+                )
             self.diffusion_states.prompt_len[req_index].fill_(prompt_len)
 
     def remove_request(self, req_id: str) -> None:
@@ -923,9 +975,19 @@ class DiffusionGemmaModelState(ModelState):
             end = int(query_start_loc_np[idx + 1])
             canvas = slice(start, end)
             soft = sc_embeds[slot, : end - start]
-            inputs_embeds[canvas] = self.model.self_conditioning(
+            conditioned = self.model.self_conditioning(
                 inputs_embeds[canvas], soft.to(inputs_embeds.dtype)
             )
+            if self.rolling:
+                causal_rows = (
+                    torch.arange(end - start, device=inputs_embeds.device)
+                    < self.diffusion_states.encode_prefix_len[slot]
+                )
+                inputs_embeds[canvas] = torch.where(
+                    causal_rows[:, None], inputs_embeds[canvas], conditioned
+                )
+            else:
+                inputs_embeds[canvas] = conditioned
 
     def prepare_inputs(self, input_batch, req_states) -> dict[str, Any]:
         states = self.diffusion_states
@@ -1014,7 +1076,28 @@ class DiffusionGemmaModelState(ModelState):
             self._causal_buf[actual_num_reqs:num_reqs] = False
         causal: bool | torch.Tensor = self._causal_buf[:num_reqs]
 
-        return build_attn_metadata(
+        if self.rolling:
+            lengths = (
+                input_batch.query_start_loc[1 : actual_num_reqs + 1]
+                - input_batch.query_start_loc[:actual_num_reqs]
+            )
+            # Captured attention must read the same allocation on every replay.
+            encode_prefix = self._encode_prefix_buf[:num_reqs]
+            encode_prefix[:actual_num_reqs] = torch.where(
+                self._causal_buf[:actual_num_reqs],
+                lengths,
+                self.diffusion_states.encode_prefix_len[slots],
+            )
+            encode_prefix[actual_num_reqs:] = 0
+            for idx in range(actual_num_reqs):
+                start, end = input_batch.query_start_loc_np[idx : idx + 2]
+                local = torch.arange(int(end - start), device=slot_mappings.device)
+                # In-place: the runner's per-layer mappings are views of this buffer.
+                slot_mappings[:, start:end].masked_fill_(
+                    local[None, :] >= encode_prefix[idx], -1
+                )
+
+        metadata = build_attn_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
             num_tokens=num_tokens,
@@ -1027,7 +1110,16 @@ class DiffusionGemmaModelState(ModelState):
             slot_mappings=slot_mappings,
             kv_cache_config=kv_cache_config,
             causal=causal,
+            for_cudagraph_capture=for_capture,
         )
+        if self.rolling:
+            from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadata
+
+            for item in metadata.values():
+                if not isinstance(item, TritonAttentionMetadata):
+                    raise ValueError("Rolling EB requires TRITON_ATTN")
+                item.encode_prefix_len = encode_prefix
+        return metadata
 
     num_new_sampled_tokens_per_step: int = 0
 
@@ -1064,7 +1156,15 @@ class DiffusionSampler:
         tp_size: int = 1,
         tp_group_name: str = "",
     ):
+        self.rolling_config = (
+            diffusion_config
+            if diffusion_config is not None and diffusion_config.sampler != "default"
+            else None
+        )
         self.sampling_states = sampler.sampling_states
+        self._rolling_generators: dict[int, torch.Generator] = {}
+        self._rolling_remaining: dict[int, int] = {}
+        self._rolling_stops: dict[int, tuple[int, ...]] = {}
         self.req_states = sampler.req_states
         self.logits_mode = sampler.logprobs_mode in ("raw_logits", "processed_logits")
         # Self-conditioning soft embed = probs @ embed_weight * normalizer,
@@ -1110,8 +1210,34 @@ class DiffusionSampler:
         # Populated after the post-sample kernel detects convergence; consumed
         # on the subsequent commit step when num_sampled=CANVAS_LEN.
         self._pending_logprobs: dict[int, LogprobsTensors] = {}
+        self._rolling_gpu_state = None
+        if self.rolling_config is not None and self.rolling_config.rolling_gpu_rng:
+            from .diffusion_gemma_rolling_gpu import RollingGPUState
+
+            self._rolling_gpu_state = RollingGPUState(self)
 
     def add_request(self, req_idx: int, prompt_len: int, sampling_params: Any) -> None:
+        if self.rolling_config is not None:
+            self._rolling_remaining[req_idx] = sampling_params.max_tokens
+            self._rolling_stops[req_idx] = tuple(
+                sampling_params.stop_token_ids
+                if sampling_params.ignore_eos
+                else sampling_params.all_stop_token_ids
+            )
+            self._rolling_generators[req_idx] = torch.Generator(
+                device=self.diffusion_states.device
+            ).manual_seed(
+                sampling_params.seed
+                if sampling_params.seed is not None
+                else torch.initial_seed()
+            )
+            if self._rolling_gpu_state is not None:
+                self._rolling_gpu_state.add_request(
+                    req_idx,
+                    self._rolling_generators[req_idx].initial_seed(),
+                    sampling_params.max_tokens,
+                    self._rolling_stops[req_idx],
+                )
         if use_penalty(sampling_params):
             logger.warning_once(
                 "DiffusionGemma does not support repetition/frequency/presence "
@@ -1160,7 +1286,24 @@ class DiffusionSampler:
         ps_gpu = async_copy_to_gpu(
             ps.astype(np.int64), device=states.is_encoder_phase.device
         )
-        states.init_canvas(ps_gpu)
+        if self.rolling_config is None:
+            states.init_canvas(ps_gpu)
+        else:
+            for slot in ps.tolist():
+                states.canvas[slot] = torch.randint(
+                    states.vocab_size,
+                    (self.canvas_length,),
+                    device=states.device,
+                    # Profiling uses dummy slots without add_request.
+                    generator=self._rolling_generators.get(slot),
+                )
+                if (
+                    self._rolling_gpu_state is not None
+                    and slot in self._rolling_generators
+                ):
+                    self._rolling_gpu_state.offsets[slot] = self._rolling_generators[
+                        slot
+                    ].get_offset()
         self.req_states.draft_tokens[ps_gpu, : self.canvas_length] = states.canvas[
             ps_gpu
         ]
@@ -1237,6 +1380,9 @@ class DiffusionSampler:
 
         if input_batch.num_draft_tokens == 0:
             return self._handle_prefill(input_batch, device)
+
+        if self.rolling_config is not None:
+            return self._rolling_sample(logits, input_batch)
 
         # --- CPU/NumPy setup (outside compile): split decode vs prefill, init
         # canvas for any new prefills, and stage decode slot indices to GPU. ---
@@ -1422,4 +1568,230 @@ class DiffusionSampler:
             per_req_nlogits_np,
             device,
             logprobs_tensors=logprobs_tensors,
+        )
+
+    def _rolling_sample(self, logits, input_batch):
+        assert self.rolling_config is not None
+        if self.rolling_config.rolling_sampler_impl in ("batched", "fused") and (
+            self.rolling_config.greedy or self._rolling_gpu_state is not None
+        ):
+            return self._rolling_sample_batched(logits, input_batch)
+        from .diffusion_gemma_rolling import rolling_step
+
+        cfg = self.rolling_config
+        assert cfg is not None
+        states = self.diffusion_states
+        n = input_batch.num_reqs
+        counts = np.diff(input_batch.cu_num_logits_np[: n + 1])
+        self._finish_prefills(input_batch, np.where(counts == 0)[0])
+        sampled = self._sampled[:n]
+        num_sampled = self._num_sampled[:n]
+        sampled.zero_()
+        num_sampled.zero_()
+        offset = 0
+        for idx, count in enumerate(counts.tolist()):
+            if count == 0:
+                continue
+            if count != self.canvas_length:
+                raise ValueError(
+                    "Rolling EB requires room for exactly B queries; increase "
+                    "max_model_len and max_num_batched_tokens"
+                )
+            slot = int(input_batch.idx_mapping_np[idx])
+            m = int(states.encode_prefix_len[slot].item())
+            if slot in self._rolling_remaining:
+                self._rolling_remaining[slot] -= m
+            result = rolling_step(
+                states.canvas[slot],
+                logits[offset : offset + count],
+                states.rolling_accepted[slot],
+                m,
+                int(states.step[slot].item()),
+                min_shift=cfg.min_shift,
+                gamma=cfg.gamma,
+                max_steps=states.max_denoising_steps,
+                t_min=cfg.t_min,
+                t_max=cfg.t_max,
+                temperature_schedule=cfg.rolling_temperature_schedule,
+                frozen=cfg.sampler == "frozen_rolling_eb",
+                greedy=cfg.greedy,
+                commit_argmax=cfg.commit_argmax,
+                renoise=cfg.renoise,
+                generator=self._rolling_generators.get(slot),
+                remaining_budget=self._rolling_remaining.get(slot),
+                stop_token_ids=self._rolling_stops.get(slot, ()),
+                conditioning_dtype=self.embed_weight.dtype,
+            )
+            offset += count
+            sampled[idx, :m] = result.emitted
+            num_sampled[idx] = m
+            states.canvas[slot] = result.tokens
+            states.rolling_accepted[slot] = result.accepted
+            states.encode_prefix_len[slot] = result.encode_prefix_len
+            states.step[slot] = result.step
+            states.self_conditioning_valid[slot] = result.conditioning_valid
+            local_probs = result.conditioning_probs[
+                :, self.sc_vocab_start : self.sc_vocab_end
+            ].to(self.embed_weight.dtype)
+            soft = (
+                local_probs
+                @ self.embed_weight[: self.sc_vocab_end - self.sc_vocab_start]
+            )
+            if self.tp_size > 1:
+                soft = torch.ops.vllm.all_reduce(soft, group_name=self.tp_group_name)
+            states.self_conditioning_embeds[slot] = soft * self.normalizer
+            self.req_states.draft_tokens[slot, :count] = result.tokens
+        return self._build_output(
+            input_batch, sampled, num_sampled, counts, logits.device
+        )
+
+    def _rolling_sample_batched(self, logits, input_batch):
+        from .diffusion_gemma_rolling_batched import (
+            rolling_route,
+            rolling_statistics,
+            rolling_statistics_fused,
+        )
+
+        cfg = self.rolling_config
+        assert cfg is not None
+        states = self.diffusion_states
+        n, b = input_batch.num_reqs, self.canvas_length
+        counts = np.diff(input_batch.cu_num_logits_np[: n + 1])
+        self._finish_prefills(input_batch, np.where(counts == 0)[0])
+        decode_np = np.where(counts > 0)[0]
+        if np.any(counts[decode_np] != b):
+            raise ValueError("Rolling EB requires exactly B decode queries")
+        slots_np = input_batch.idx_mapping_np[decode_np]
+        slots = torch.as_tensor(slots_np, device=logits.device, dtype=torch.long)
+        decode = torch.as_tensor(decode_np, device=logits.device, dtype=torch.long)
+        if self._rolling_gpu_state is not None:
+            self._sampled[:n].zero_()
+            self._num_sampled[:n].zero_()
+            self._rolling_gpu_state.run(self, logits, slots, decode)
+            return self._build_output(
+                input_batch,
+                self._sampled[:n],
+                self._num_sampled[:n],
+                counts,
+                logits.device,
+            )
+        m = states.encode_prefix_len[slots]
+        # One small D2H copy per batch retains the oracle's variable-size
+        # randint calls and exact per-request RNG streams. This is deliberately
+        # still eager; graph replay requires a separately validated GPU RNG path.
+        host_m = m.tolist()
+        noise = []
+        budgets = []
+        stops = []
+        for slot, committed in zip(slots_np.tolist(), host_m):
+            if slot in self._rolling_remaining:
+                self._rolling_remaining[slot] -= committed
+            budgets.append(self._rolling_remaining.get(slot, 2**31 - 1))
+            stops.append(self._rolling_stops.get(slot, ()))
+            rng = self._rolling_generators.get(slot)
+            noise.append(
+                torch.cat(
+                    [
+                        torch.randint(
+                            self.vocab_size,
+                            (b - committed,),
+                            device=logits.device,
+                            generator=rng,
+                        ),
+                        torch.randint(
+                            self.vocab_size,
+                            (committed,),
+                            device=logits.device,
+                            generator=rng,
+                        ),
+                    ]
+                )
+            )
+        noise = torch.stack(noise)
+        sampled, num_sampled = self._sampled[:n], self._num_sampled[:n]
+        sampled.zero_()
+        num_sampled.zero_()
+        positions = torch.arange(b, device=logits.device)[None, :]
+        sampled[decode] = torch.where(
+            positions < m[:, None], states.canvas[slots], 0
+        ).to(sampled.dtype)
+        num_sampled[decode] = m
+        if all(committed == b for committed in host_m):
+            states.canvas[slots] = noise
+            states.rolling_accepted[slots] = False
+            states.encode_prefix_len[slots] = 0
+            states.step[slots] = 0
+            states.self_conditioning_valid[slots] = False
+            states.self_conditioning_embeds[slots] = 0
+            self.req_states.draft_tokens[slots, :b] = noise.to(
+                self.req_states.draft_tokens.dtype
+            )
+            return self._build_output(
+                input_batch, sampled, num_sampled, counts, logits.device
+            )
+        step = states.step[slots]
+        if cfg.rolling_temperature_schedule == "position":
+            temperature = torch.linspace(cfg.t_min, cfg.t_max, b, device=logits.device)
+            temperature = temperature.repeat(logits.shape[0] // b)
+        else:
+            temperature = cfg.t_min + (cfg.t_max - cfg.t_min) * (
+                (states.max_denoising_steps - torch.where(m > 0, 0, step))
+                / states.max_denoising_steps
+            )
+            temperature = temperature.repeat_interleave(b)
+        statistics = (
+            rolling_statistics_fused
+            if cfg.rolling_sampler_impl == "fused"
+            else rolling_statistics
+        )
+        entropy, predicted, local_probs = statistics(
+            logits,
+            temperature,
+            conditioning_dtype=self.embed_weight.dtype,
+            vocab_start=self.sc_vocab_start,
+            vocab_end=self.sc_vocab_end,
+        )
+        max_stops = max(1, max(len(ids) for ids in stops))
+        stop_tensor = torch.tensor(
+            [list(ids) + [-1] * (max_stops - len(ids)) for ids in stops],
+            device=logits.device,
+        )
+        tokens, accepted, valid, pending, steps, gather = rolling_route(
+            states.canvas[slots],
+            states.rolling_accepted[slots],
+            entropy.view(-1, b),
+            predicted.view(-1, b),
+            noise,
+            m,
+            step,
+            torch.tensor(budgets, device=logits.device, dtype=torch.int32),
+            stop_tensor,
+            min_shift=cfg.min_shift,
+            gamma=cfg.gamma,
+            max_steps=states.max_denoising_steps,
+            frozen=cfg.sampler == "frozen_rolling_eb",
+            renoise=cfg.renoise,
+            commit_argmax=cfg.commit_argmax,
+            argmax_tokens=predicted.view(-1, b),
+        )
+        soft = (
+            local_probs @ self.embed_weight[: self.sc_vocab_end - self.sc_vocab_start]
+        )
+        if self.tp_size > 1:
+            soft = torch.ops.vllm.all_reduce(soft, group_name=self.tp_group_name)
+        soft = (soft * self.normalizer).view(len(slots_np), b, -1)
+        soft = soft.gather(1, gather[:, :, None].expand_as(soft))
+        states.self_conditioning_embeds[slots] = torch.where(
+            valid[:, :, None], soft, 0
+        ).to(states.self_conditioning_embeds.dtype)
+        states.self_conditioning_valid[slots] = valid
+        states.canvas[slots] = tokens
+        states.rolling_accepted[slots] = accepted
+        states.encode_prefix_len[slots] = pending
+        states.step[slots] = steps.to(states.step.dtype)
+        self.req_states.draft_tokens[slots, :b] = tokens.to(
+            self.req_states.draft_tokens.dtype
+        )
+        return self._build_output(
+            input_batch, sampled, num_sampled, counts, logits.device
         )
