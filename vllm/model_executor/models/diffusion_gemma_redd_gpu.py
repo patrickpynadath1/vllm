@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Persistent GPU rolling state and graph-capturable Philox draws."""
+"""Persistent GPU REDD state and graph-capturable Philox draws."""
 
 import torch
 
@@ -48,7 +48,7 @@ def _sample_tiles(
     tl.store(Choices + row * TILES + tile, winner)
 
 
-def rolling_categorical(logits, temperature, seeds, offsets, slots, b, scores, choices):
+def redd_categorical(logits, temperature, seeds, offsets, slots, b, scores, choices):
     """Gumbel-max categorical draws without a full-vocabulary noise buffer.
 
     Distribution matches softmax(logits / temperature); the RNG stream is
@@ -72,7 +72,7 @@ def rolling_categorical(logits, temperature, seeds, offsets, slots, b, scores, c
 
 
 @triton.jit
-def _rolling_noise(
+def _redd_noise(
     Seeds,
     Offsets,
     Slots,
@@ -111,11 +111,11 @@ def _rolling_noise(
     )
 
 
-def rolling_noise(seeds, offsets, slots, m, noise, next_offsets, vocab):
+def redd_noise(seeds, offsets, slots, m, noise, next_offsets, vocab):
     b = noise.shape[1]
     if not 1 <= b <= 256 or not 0 < vocab < 2**28:
         raise ValueError("Exact GPU randint currently requires B<=256 and vocab<2**28")
-    _rolling_noise[(len(slots),)](
+    _redd_noise[(len(slots),)](
         seeds,
         offsets,
         slots,
@@ -190,12 +190,12 @@ def _finish(
         tl.store(StateOffsets + slot, tl.load(Offsets + row))
 
 
-class RollingGPUState:
+class REDDGPUState:
     def __init__(self, sampler):
         states = sampler.diffusion_states
         n, v, device = states.max_num_reqs, sampler.vocab_size, states.device
         if not 1 <= sampler.canvas_length <= 256 or v >= 2**28:
-            raise ValueError("GPU rolling RNG requires B<=256 and vocab<2**28")
+            raise ValueError("GPU REDD RNG requires B<=256 and vocab<2**28")
         self.seeds = torch.zeros(n, device=device, dtype=torch.int64)
         self.offsets = torch.zeros_like(self.seeds)
         self.budgets = torch.full_like(self.seeds, 2**31 - 1)
@@ -214,7 +214,7 @@ class RollingGPUState:
     def run(self, sampler, logits, slots, decode):
         # A fixed shared limit keeps collective shapes identical across TP ranks
         # without reading GPU state or querying per-rank free memory each step.
-        group = sampler.rolling_config.rolling_sampler_max_batch_size
+        group = sampler.redd_config.redd_sampler_max_batch_size
         b = sampler.canvas_length
         for start in range(0, len(slots), group):
             end = min(start + group, len(slots))
@@ -226,23 +226,23 @@ class RollingGPUState:
             )
 
     def _run_tile(self, sampler, logits, slots, decode):
-        cfg = sampler.rolling_config
+        cfg = sampler.redd_config
         key = (
             len(slots),
             cfg.sampler,
-            cfg.rolling_sampler_cudagraphs,
+            cfg.redd_sampler_cudagraphs,
             cfg.greedy,
             cfg.commit_argmax,
-            cfg.rolling_temperature_schedule,
+            cfg.redd_temperature_schedule,
             cfg.t_min,
             cfg.t_max,
         )
         if key not in self.workspaces:
-            self.workspaces[key] = RollingGPUWorkspace(self, sampler, len(slots))
+            self.workspaces[key] = REDDGPUWorkspace(self, sampler, len(slots))
         ws = self.workspaces[key]
         ws.slots.copy_(slots)
         ws.decode.copy_(decode)
-        if cfg.rolling_sampler_cudagraphs:
+        if cfg.redd_sampler_cudagraphs:
             ws.logits.copy_(logits)
             if ws.graph is None:
                 # Warmup and capture read state but do not mutate it. Only the
@@ -281,7 +281,7 @@ class RollingGPUState:
             soft,
             sampler.normalizer,
             states.canvas,
-            states.rolling_accepted,
+            states.redd_accepted,
             states.encode_prefix_len,
             states.step,
             states.self_conditioning_valid,
@@ -299,7 +299,7 @@ class RollingGPUState:
         )
 
 
-class RollingGPUWorkspace:
+class REDDGPUWorkspace:
     def __init__(self, owner, sampler, n):
         self.owner, self.sampler = owner, sampler
         b, v, device = (
@@ -315,26 +315,26 @@ class RollingGPUWorkspace:
         self.sample_choices = torch.empty_like(self.sample_scores, dtype=torch.int64)
         self.logits = (
             torch.empty(n * b, v, device=device, dtype=torch.float32)
-            if sampler.rolling_config.rolling_sampler_cudagraphs
+            if sampler.redd_config.redd_sampler_cudagraphs
             else None
         )
         self.graph = None
         self.outputs = None
 
     def compute(self, logits):
-        from .diffusion_gemma_rolling_batched import (
-            rolling_route,
-            rolling_statistics_fused,
+        from .diffusion_gemma_redd_batched import (
+            redd_route,
+            redd_statistics_fused,
         )
 
         sampler, owner = self.sampler, self.owner
-        cfg, states = sampler.rolling_config, sampler.diffusion_states
+        cfg, states = sampler.redd_config, sampler.diffusion_states
         b = sampler.canvas_length
         m = states.encode_prefix_len[self.slots]
         step = states.step[self.slots]
         old = states.canvas[self.slots]
         budgets = owner.budgets[self.slots] - m
-        rolling_noise(
+        redd_noise(
             owner.seeds,
             owner.offsets,
             self.slots,
@@ -343,7 +343,7 @@ class RollingGPUWorkspace:
             self.next_offsets,
             sampler.vocab_size,
         )
-        if cfg.rolling_temperature_schedule == "position":
+        if cfg.redd_temperature_schedule == "position":
             temperature = torch.linspace(cfg.t_min, cfg.t_max, b, device=logits.device)
             temperature = temperature.repeat(logits.shape[0] // b)
         else:
@@ -352,7 +352,7 @@ class RollingGPUWorkspace:
                 / states.max_denoising_steps
             )
             temperature = temperature.repeat_interleave(b)
-        entropy, predicted, local_probs = rolling_statistics_fused(
+        entropy, predicted, local_probs = redd_statistics_fused(
             logits,
             temperature,
             conditioning_dtype=sampler.embed_weight.dtype,
@@ -361,7 +361,7 @@ class RollingGPUWorkspace:
         )
         argmax_tokens = predicted.view(-1, b)
         if not cfg.greedy:
-            predicted = rolling_categorical(
+            predicted = redd_categorical(
                 logits,
                 temperature,
                 owner.seeds,
@@ -371,9 +371,9 @@ class RollingGPUWorkspace:
                 self.sample_scores,
                 self.sample_choices,
             )
-        tokens, accepted, _valid, pending, steps, _gather = rolling_route(
+        tokens, accepted, _valid, pending, steps, _gather = redd_route(
             old,
-            states.rolling_accepted[self.slots],
+            states.redd_accepted[self.slots],
             entropy.view(-1, b),
             predicted.view(-1, b),
             self.noise,
@@ -384,7 +384,7 @@ class RollingGPUWorkspace:
             min_shift=cfg.min_shift,
             gamma=cfg.gamma,
             max_steps=states.max_denoising_steps,
-            frozen=cfg.sampler == "frozen_rolling_eb",
+            frozen=cfg.sampler == "frozen_redd",
             renoise=cfg.renoise,
             stop_flags=owner.stop_flags[self.slots],
             commit_argmax=cfg.commit_argmax,

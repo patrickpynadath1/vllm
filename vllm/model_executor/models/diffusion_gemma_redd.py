@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Eager rolling EB transition, independent of engine scheduling.
+"""Eager REDD transition, independent of engine scheduling.
 
 Inputs contain exactly B queries. The first m queries encode the prefix selected
 on the previous iteration. Routing acts on the B-m suffix, then refills m slots.
@@ -13,7 +13,7 @@ import torch
 
 
 @dataclass
-class RollingStep:
+class REDDStep:
     tokens: torch.Tensor
     accepted: torch.Tensor
     conditioning_probs: torch.Tensor
@@ -23,7 +23,7 @@ class RollingStep:
     emitted: torch.Tensor
 
 
-def rolling_step(
+def redd_step(
     tokens: torch.Tensor,
     logits: torch.Tensor,
     accepted: torch.Tensor,
@@ -44,12 +44,12 @@ def rolling_step(
     remaining_budget: int | None = None,
     stop_token_ids: tuple[int, ...] = (),
     conditioning_dtype: torch.dtype = torch.float32,
-) -> RollingStep:
+) -> REDDStep:
     """Route the suffix; acceptance is persistent only in the frozen variant."""
     b, vocab = logits.shape
     m = encode_prefix_len
     if not 0 <= m <= b or not 1 <= min_shift <= b:
-        raise ValueError("Invalid rolling prefix or minimum shift")
+        raise ValueError("Invalid REDD prefix or minimum shift")
     emitted = tokens[:m].clone()
     current = tokens[m:]
     old_accepted = accepted[m:]
@@ -58,7 +58,7 @@ def rolling_step(
     valid = torch.zeros(b, dtype=torch.bool, device=tokens.device)
     pending = torch.zeros((), dtype=torch.int32, device=tokens.device)
     if m == b:
-        return RollingStep(
+        return REDDStep(
             torch.randint(
                 vocab,
                 (b,),
@@ -84,7 +84,7 @@ def rolling_step(
         temperature = t_min + (t_max - t_min) * (remaining / max_steps)
         scaled = logits[m:].float() / temperature
     else:
-        raise ValueError("Unknown rolling temperature schedule")
+        raise ValueError("Unknown REDD temperature schedule")
     predicted = (
         scaled.argmax(-1)
         if greedy
@@ -139,7 +139,7 @@ def rolling_step(
     refill = torch.randint(
         vocab, (m,), device=tokens.device, dtype=tokens.dtype, generator=generator
     )
-    return RollingStep(
+    return REDDStep(
         torch.cat((routed, refill)),
         torch.cat(
             (ready if frozen else torch.zeros_like(ready), accepted.new_zeros(m))

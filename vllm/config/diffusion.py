@@ -23,32 +23,32 @@ class DiffusionConfig:
     """Length of the denoising canvas (block).  Also determines the number of
     speculative tokens scheduled per step."""
 
-    sampler: Literal["default", "rolling_eb", "frozen_rolling_eb"] = "default"
+    sampler: Literal["default", "redd", "frozen_redd"] = "default"
     """Sampling algorithm; default retains the stock DiffusionGemma sampler."""
     min_shift: int = Field(default=32, gt=0)
     """Minimum contiguous accepted prefix that triggers a rolling commit."""
     gamma: float = Field(default=0.1, ge=0)
-    """Entropy budget for selecting accepted rolling positions."""
+    """Entropy budget for selecting accepted REDD positions."""
     t_min: float = Field(default=0.4, gt=0)
-    """Minimum rolling sampling temperature."""
+    """Minimum REDD sampling temperature."""
     t_max: float = Field(default=0.8, gt=0)
-    """Maximum rolling sampling temperature."""
-    rolling_temperature_schedule: Literal["position", "temporal"] = "position"
-    """Rolling canvas temperature: t_min at the first slot, t_max at the last."""
+    """Maximum REDD sampling temperature."""
+    redd_temperature_schedule: Literal["position", "temporal"] = "position"
+    """REDD canvas temperature: t_min at the first slot, t_max at the last."""
     commit_argmax: bool = False
     """Finalize each selected rolling prefix with argmax; canvas updates may sample."""
     greedy: bool = True
     """Use argmax canvas updates instead of stochastic categorical draws."""
     renoise: bool = True
     """Replace rejected canvas positions with random tokens."""
-    rolling_sampler_impl: Literal["eager", "batched", "fused"] = "eager"
-    """Execution path for rolling routing and statistics."""
-    rolling_gpu_rng: bool = False
-    """Use persistent GPU rolling state and categorical random sampling."""
-    rolling_sampler_cudagraphs: bool = False
+    redd_sampler_impl: Literal["eager", "batched", "fused"] = "eager"
+    """Execution path for REDD routing and statistics."""
+    redd_gpu_rng: bool = False
+    """Use persistent GPU REDD state and categorical random sampling."""
+    redd_sampler_cudagraphs: bool = False
     """Capture sampler operations separately from model CUDA graphs."""
-    rolling_sampler_max_batch_size: int = Field(default=4, gt=0)
-    """Maximum requests per GPU rolling sampler tile; identical across TP ranks."""
+    redd_sampler_max_batch_size: int = Field(default=4, gt=0)
+    """Maximum requests per GPU REDD sampler tile; identical across TP ranks."""
 
     max_denoising_steps: int | None = None
     """Maximum number of denoising iterations per canvas block.

@@ -609,7 +609,7 @@ class Scheduler(SchedulerInterface):
                 and request.spec_token_ids
                 and num_new_tokens < diffusion.canvas_length
             ):
-                # A rolling pass cannot be split: suffix visibility depends on B.
+                # A REDD pass cannot be split: suffix visibility depends on B.
                 req_index += 1
                 continue
 

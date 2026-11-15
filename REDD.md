@@ -1,6 +1,9 @@
-# DiffusionGemma rolling EB
+# REDD for DiffusionGemma
 
-This branch adds `rolling_eb` and `frozen_rolling_eb` to vLLM v0.29.0
+REDD (Rolling Entropy Discrete Denoiser) is the sampler from the paper
+"REDD: A Rolling Entropy Discrete Denoiser for Diffusion Language Models".
+
+This branch adds `redd` and `frozen_redd` to vLLM v0.29.0
 (base `98dff2a81d747d1dba01a47f939f48c3526d4206`).
 
 Use the pinned CUDA 12.9 vLLM wheel for compiled resources. Setup, serving
@@ -26,3 +29,17 @@ This is a research fork, not an upstream contribution. The initial changes were
 AI-assisted and preserve the evaluated patch's algorithm, with config field
 documentation, type narrowing, and vLLM-compatible Triton imports added during
 migration. Cross-project reference tests remain in the eval repository to use its PyTorch oracle.
+
+## Renamed options
+
+Older eval configs used the pre-paper names. Update them as follows:
+
+| Old | New |
+| --- | --- |
+| `sampler=rolling_eb` | `sampler=redd` |
+| `sampler=frozen_rolling_eb` | `sampler=frozen_redd` |
+| `rolling_temperature_schedule` | `redd_temperature_schedule` |
+| `rolling_sampler_impl` | `redd_sampler_impl` |
+| `rolling_gpu_rng` | `redd_gpu_rng` |
+| `rolling_sampler_cudagraphs` | `redd_sampler_cudagraphs` |
+| `rolling_sampler_max_batch_size` | `redd_sampler_max_batch_size` |
