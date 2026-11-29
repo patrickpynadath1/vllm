@@ -658,6 +658,131 @@ def _compiled_sample_step(
     return scaled
 
 
+@torch.compile(dynamic=False, backend=current_platform.simple_compile_backend)
+def _compiled_stock_post_step(
+    # Precomputed by two-pass fused Triton logits kernel
+    token_entropy: torch.Tensor,  # [num_decode, CL]
+    argmax_tokens: torch.Tensor,  # [num_decode, CL]
+    new_tokens: torch.Tensor,  # [num_decode, CL]
+    local_probs: torch.Tensor,  # [num_decode, CL, vocab_shard]
+    # Request mapping
+    decode_slots: torch.Tensor,
+    decode_idx: torch.Tensor,
+    all_slots: torch.Tensor,
+    valid_canvas_len: torch.Tensor,
+    # State tensors (modified in-place)
+    canvas: torch.Tensor,
+    argmax_canvas: torch.Tensor,
+    step_tensor: torch.Tensor,
+    is_encoder_phase: torch.Tensor,
+    confident_tensor: torch.Tensor,
+    sc_embeds: torch.Tensor,
+    embed_weight: torch.Tensor,
+    normalizer: torch.Tensor,
+    history: torch.Tensor,
+    history_len_tensor: torch.Tensor,
+    # Output tensors (modified in-place)
+    sampled: torch.Tensor,
+    num_sampled: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    # Scalar config
+    max_denoising_steps: float,
+    confidence_threshold: float,
+    vocab_size: int,
+    CL: int,
+    ST: int,
+    entropy_bound: float,
+    sc_vocab_start: int,
+    sc_vocab_end: int,
+    tp_size: int,
+    tp_group_name: str,
+) -> None:
+    """Post-logits stock DiffusionGemma decode step paired with stock_sample_fused."""
+    num_decode = decode_slots.shape[0]
+    device = decode_slots.device
+
+    mean_entropy = token_entropy.mean(dim=-1)
+    confident_tensor[decode_slots] = mean_entropy < confidence_threshold
+
+    sorted_ent, sorted_idx = torch.sort(token_entropy, dim=-1)
+    cumsum_ent = torch.cumsum(sorted_ent, dim=-1)
+    cummax_ent = torch.cummax(sorted_ent, dim=-1).values
+    sorted_mask = (cumsum_ent - cummax_ent) <= entropy_bound
+    eb_mask = torch.zeros_like(sorted_mask)
+    eb_mask.scatter_(1, sorted_idx, sorted_mask)
+
+    is_commit = is_encoder_phase[decode_slots]
+    is_denoise = ~is_commit
+    cur_step = step_tensor[decode_slots].float()
+
+    new_step_val = torch.where(
+        is_denoise,
+        (cur_step + 1).to(step_tensor.dtype),
+        step_tensor.new_zeros(num_decode),
+    )
+    step_tensor[decode_slots] = new_step_val
+
+    random_tokens = torch.randint(
+        0, vocab_size, (num_decode, CL), device=device, dtype=canvas.dtype
+    )
+    denoise_canvas = torch.where(eb_mask, new_tokens, random_tokens)
+    canvas[decode_slots] = torch.where(
+        is_commit.unsqueeze(1), random_tokens, denoise_canvas
+    )
+
+    hist_len = history_len_tensor[decode_slots]
+    write_pos = hist_len % ST
+    for i in range(ST):
+        write_here = ((write_pos == i) & is_denoise).unsqueeze(1)
+        history[decode_slots, i] = torch.where(
+            write_here, argmax_tokens, history[decode_slots, i]
+        )
+
+    argmax_canvas[decode_slots] = torch.where(
+        is_denoise.unsqueeze(1), argmax_tokens, argmax_canvas[decode_slots]
+    )
+
+    new_hist_len = torch.where(is_denoise, hist_len + 1, hist_len.new_zeros(num_decode))
+    history_len_tensor[decode_slots] = new_hist_len
+
+    sampled[decode_idx] = argmax_canvas[decode_slots].to(
+        sampled.dtype
+    ) * is_commit.unsqueeze(1).to(sampled.dtype)
+    num_sampled[decode_idx] = is_commit.to(num_sampled.dtype) * valid_canvas_len.to(
+        num_sampled.dtype
+    )
+
+    ref = history[decode_slots, 0]
+    mismatch = torch.zeros(num_decode, device=device, dtype=torch.int32)
+    for h in range(1, ST):
+        mismatch = mismatch + (ref != history[decode_slots, h]).sum(dim=-1).int()
+    stable = mismatch == 0
+
+    step_after = step_tensor[decode_slots]
+    converged = (stable & confident_tensor[decode_slots] & (new_hist_len >= ST)) | (
+        step_after >= max_denoising_steps
+    )
+    is_encoder_phase[decode_slots] = torch.where(
+        is_commit, is_commit.new_zeros(num_decode), converged
+    )
+
+    sc_keep = (is_denoise & ~is_encoder_phase[decode_slots])[:, None, None]
+    soft_embeds = torch.matmul(
+        local_probs, embed_weight[: sc_vocab_end - sc_vocab_start]
+    )
+    if tp_size > 1:
+        soft_embeds = torch.ops.vllm.all_reduce(soft_embeds, group_name=tp_group_name)
+    soft_embeds = soft_embeds * normalizer
+    sc_embeds[decode_slots] = soft_embeds * sc_keep
+
+    newly_converged = (converged & is_denoise).unsqueeze(1)
+    canvas[decode_slots] = torch.where(
+        newly_converged, argmax_canvas[decode_slots], canvas[decode_slots]
+    )
+
+    draft_tokens[all_slots, :CL] = canvas[all_slots]
+
+
 class DiffusionGemmaRequestStates:
     """Pre-allocated GPU tensors for DiffusionGemma per-request state.
 
@@ -1277,6 +1402,14 @@ class DiffusionSampler:
         # Populated after the post-sample kernel detects convergence; consumed
         # on the subsequent commit step when num_sampled=CANVAS_LEN.
         self._pending_logprobs: dict[int, LogprobsTensors] = {}
+        self._stock_rng_seeds = (
+            torch.arange(max_num_reqs, device=device, dtype=torch.int64)
+            ^ (torch.initial_seed() & 0x7FFFFFFFFFFFFFFF)
+        )
+        self._stock_rng_offsets = torch.zeros(
+            max_num_reqs, device=device, dtype=torch.int64
+        )
+        self._stock_fused_partials: torch.Tensor | None = None
         self._res_gpu_state = None
         if self.res_config is not None and self.res_config.res_gpu_rng:
             from .diffusion_gemma_res_gpu import RESGPUState
@@ -1527,82 +1660,165 @@ class DiffusionSampler:
         is_decode_np = per_req_nlogits_np > 0
         max_num_logprobs = self.sampling_states.max_num_logprobs(slots_np)
 
-        # Sample over the [num_decode * CL, vocab] logits. The fp32 pipeline in
-        # _compiled_sample_step keeps several live [group * CL, vocab] copies, so
-        # size each tile to a fraction of free memory to bound the transient at
-        # high concurrency. Tiling is bit-identical to a single pass.
+        # Sample over the [num_decode * CL, vocab] logits. When logprobs are
+        # not requested on CUDA, use the two-pass fused Triton logits kernel
+        # (same kernel family as RES) so logits are read only twice from HBM.
+        import os
+
+        use_stock_fused = (
+            max_num_logprobs < 0
+            and logits.is_cuda
+            and os.environ.get("VLLM_DG_FUSED_SAMPLER", "1") != "0"
+        )
         group = max(num_decode, 1)
         if num_decode > 0:
-            free, _ = current_platform.mem_get_info()
-            # ~10 transient fp32 copies of [group * CL, vocab] inside the step
-            # (eager peaks at ~8; pad for allocator overhead and small tensors).
-            bytes_per_req = CL * self.vocab_size * 4 * 10
-            budget = int(free * 0.5) // max(bytes_per_req, 1)
-            group = max(1, min(num_decode, budget))
+            if use_stock_fused:
+                group = max(1, min(num_decode, 16))
+            else:
+                free, _ = current_platform.mem_get_info()
+                # ~10 transient fp32 copies of [group * CL, vocab] inside the step
+                # (eager peaks at ~8; pad for allocator overhead and small tensors).
+                bytes_per_req = CL * self.vocab_size * 4 * 10
+                budget = int(free * 0.5) // max(bytes_per_req, 1)
+                group = max(1, min(num_decode, budget))
 
-        for start_req in range(0, num_decode, group):
-            end_req = min(start_req + group, num_decode)
-            tile = slice(start_req, end_req)
-            tile_slots = decode_slots[tile]
+        if use_stock_fused and num_decode > 0:
+            from .diffusion_gemma_res_fused import TILE, stock_sample_fused
 
-            scaled = _compiled_sample_step(
-                logits[start_req * CL : end_req * CL],
-                tile_slots,
-                decode_idx[tile],
-                all_slots,
-                valid_canvas_len[tile],
-                # State
-                states.canvas,
-                states.argmax_canvas,
-                states.step,
-                states.is_encoder_phase,
-                states.confident,
-                states.self_conditioning_embeds,
-                self.embed_weight,
-                self.normalizer,
-                states.accepted_canvas_history,
-                states.accepted_canvas_history_len,
-                # Output
-                sampled,
-                num_sampled,
-                self.req_states.draft_tokens,
-                # Config
-                max_denoising_steps=float(states.max_denoising_steps),
-                t_min=self.t_min,
-                t_max=self.t_max,
-                confidence_threshold=self.confidence_threshold,
-                vocab_size=self.vocab_size,
-                CL=CL,
-                ST=states.stability_threshold,
-                entropy_bound=self.entropy_bound,
-                sc_vocab_start=self.sc_vocab_start,
-                sc_vocab_end=self.sc_vocab_end,
-                tp_size=self.tp_size,
-                tp_group_name=self.tp_group_name,
-            )
+            tiles = triton.cdiv(self.vocab_size, TILE)
+            need_rows = group * CL
+            if (
+                self._stock_fused_partials is None
+                or self._stock_fused_partials.shape[0] < need_rows
+                or self._stock_fused_partials.shape[1] != tiles * 8
+            ):
+                self._stock_fused_partials = torch.empty(
+                    need_rows, tiles * 8, device=device, dtype=torch.float32
+                )
+            for start_req in range(0, num_decode, group):
+                end_req = min(start_req + group, num_decode)
+                tile = slice(start_req, end_req)
+                tile_slots = decode_slots[tile]
+                tile_n = end_req - start_req
+                steps_f = states.step[tile_slots].float()
+                remaining = (float(states.max_denoising_steps) - steps_f).clamp(min=1.0)
+                temp = self.t_min + (self.t_max - self.t_min) * (
+                    remaining / float(states.max_denoising_steps)
+                )
+                temp_rows = temp.clamp(min=1e-10).repeat_interleave(CL)
+                token_entropy, argmax_tokens, new_tokens, local_probs = (
+                    stock_sample_fused(
+                        logits[start_req * CL : end_req * CL],
+                        temp_rows,
+                        self._stock_rng_seeds,
+                        self._stock_rng_offsets,
+                        tile_slots,
+                        CL,
+                        self._stock_fused_partials,
+                        sample=self.t_max > 0,
+                        conditioning_dtype=self.embed_weight.dtype,
+                        vocab_start=self.sc_vocab_start,
+                        vocab_end=self.sc_vocab_end,
+                    )
+                )
+                self._stock_rng_offsets[tile_slots] += 1
+                _compiled_stock_post_step(
+                    token_entropy.view(tile_n, CL),
+                    argmax_tokens.view(tile_n, CL),
+                    new_tokens.view(tile_n, CL),
+                    local_probs.view(tile_n, CL, -1),
+                    tile_slots,
+                    decode_idx[tile],
+                    all_slots,
+                    valid_canvas_len[tile],
+                    states.canvas,
+                    states.argmax_canvas,
+                    states.step,
+                    states.is_encoder_phase,
+                    states.confident,
+                    states.self_conditioning_embeds,
+                    self.embed_weight,
+                    self.normalizer,
+                    states.accepted_canvas_history,
+                    states.accepted_canvas_history_len,
+                    sampled,
+                    num_sampled,
+                    self.req_states.draft_tokens,
+                    max_denoising_steps=float(states.max_denoising_steps),
+                    confidence_threshold=self.confidence_threshold,
+                    vocab_size=self.vocab_size,
+                    CL=CL,
+                    ST=states.stability_threshold,
+                    entropy_bound=self.entropy_bound,
+                    sc_vocab_start=self.sc_vocab_start,
+                    sc_vocab_end=self.sc_vocab_end,
+                    tp_size=self.tp_size,
+                    tp_group_name=self.tp_group_name,
+                )
+        else:
+            for start_req in range(0, num_decode, group):
+                end_req = min(start_req + group, num_decode)
+                tile = slice(start_req, end_req)
+                tile_slots = decode_slots[tile]
 
-            # Logprobs for denoise steps that just converged (is_encoder_phase
-            # flipped False→True), stashed per tile so `scaled` is freed each tile.
-            if max_num_logprobs >= 0:
-                converged_mask = states.is_encoder_phase[tile_slots]
-                just_converged = converged_mask & ~is_committing[tile]
-                if just_converged.any():
-                    flat_logits = scaled.reshape(-1, scaled.shape[-1])
-                    argmax_tokens = scaled.argmax(dim=-1)
-                    for local_idx in just_converged.nonzero(as_tuple=True)[0]:
-                        li = local_idx.item()
-                        slot = tile_slots[local_idx]
-                        # Stash only the real canvas positions (== CL unless this
-                        # canvas was truncated near max_model_len); padded tail
-                        # positions are never emitted.
-                        k_i = int(valid_canvas_len_np[start_req + li])
-                        pos = li * CL
-                        self._pending_logprobs[slot.item()] = compute_topk_scores(
-                            flat_logits[pos : pos + k_i],
-                            max_num_logprobs,
-                            argmax_tokens[local_idx][:k_i],
-                            logits_mode=self.logits_mode,
-                        )
+                scaled = _compiled_sample_step(
+                    logits[start_req * CL : end_req * CL],
+                    tile_slots,
+                    decode_idx[tile],
+                    all_slots,
+                    valid_canvas_len[tile],
+                    # State
+                    states.canvas,
+                    states.argmax_canvas,
+                    states.step,
+                    states.is_encoder_phase,
+                    states.confident,
+                    states.self_conditioning_embeds,
+                    self.embed_weight,
+                    self.normalizer,
+                    states.accepted_canvas_history,
+                    states.accepted_canvas_history_len,
+                    # Output
+                    sampled,
+                    num_sampled,
+                    self.req_states.draft_tokens,
+                    # Config
+                    max_denoising_steps=float(states.max_denoising_steps),
+                    t_min=self.t_min,
+                    t_max=self.t_max,
+                    confidence_threshold=self.confidence_threshold,
+                    vocab_size=self.vocab_size,
+                    CL=CL,
+                    ST=states.stability_threshold,
+                    entropy_bound=self.entropy_bound,
+                    sc_vocab_start=self.sc_vocab_start,
+                    sc_vocab_end=self.sc_vocab_end,
+                    tp_size=self.tp_size,
+                    tp_group_name=self.tp_group_name,
+                )
+
+                # Logprobs for denoise steps that just converged (is_encoder_phase
+                # flipped False→True), stashed per tile so `scaled` is freed each tile.
+                if max_num_logprobs >= 0:
+                    converged_mask = states.is_encoder_phase[tile_slots]
+                    just_converged = converged_mask & ~is_committing[tile]
+                    if just_converged.any():
+                        flat_logits = scaled.reshape(-1, scaled.shape[-1])
+                        argmax_tokens = scaled.argmax(dim=-1)
+                        for local_idx in just_converged.nonzero(as_tuple=True)[0]:
+                            li = local_idx.item()
+                            slot = tile_slots[local_idx]
+                            # Stash only the real canvas positions (== CL unless this
+                            # canvas was truncated near max_model_len); padded tail
+                            # positions are never emitted.
+                            k_i = int(valid_canvas_len_np[start_req + li])
+                            pos = li * CL
+                            self._pending_logprobs[slot.item()] = compute_topk_scores(
+                                flat_logits[pos : pos + k_i],
+                                max_num_logprobs,
+                                argmax_tokens[local_idx][:k_i],
+                                logits_mode=self.logits_mode,
+                            )
 
         # Commit steps: is_committing was True at entry. Reassemble previously
         # stashed logprobs and attach to SamplerOutput.

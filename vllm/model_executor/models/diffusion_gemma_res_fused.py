@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Two-pass fused Triton sampler kernel for RES.
+"""Two-pass fused Triton sampler kernel for DiffusionGemma (both Stock and RES).
 
-Computes fp32 entropy, argmax, optional Gumbel-max categorical draw (on the
-same Philox stream as ``res_categorical``), and bf16 self-conditioning
-probabilities while reading the [rows, vocab] logits tensor from HBM only twice:
-  1. Streaming vocab tiles: fp32 max/sum-exp/centered entropy stats, bf16
-     max/sum-exp for self-conditioning, argmax, and Philox Gumbel-max draw.
+Computes fp32 entropy, argmax, optional Gumbel-max categorical draw (on a
+Philox stream), and self-conditioning probabilities while reading the
+[rows, vocab] logits tensor from HBM only twice:
+  1. Streaming vocab tiles: fp32 max/sum-exp/centered entropy stats, optional
+     bf16 max/sum-exp for self-conditioning, argmax, and Philox Gumbel-max draw.
   2. Per-row combine across tiles.
   3. Second logits read writing normalized self-conditioning probabilities.
 """
@@ -31,6 +31,7 @@ def _stats_tiles(
     TILES: tl.constexpr,
     BLOCK: tl.constexpr,
     SAMPLE: tl.constexpr,
+    BF16_SC: tl.constexpr,
 ):
     row, tile = tl.program_id(0), tl.program_id(1)
     col = tile * BLOCK + tl.arange(0, BLOCK)
@@ -39,13 +40,19 @@ def _stats_tiles(
         tl.float32
     )
     x = x / tl.load(Temperature + row)
-    xb = x.to(tl.bfloat16).to(tl.float32)
+    finite = inside & (x > -float("inf"))
     m = tl.max(x, 0)
-    e = tl.where(inside, tl.exp(x - m), 0.0)
+    e = tl.where(finite, tl.exp(x - m), 0.0)
     s = tl.sum(e, 0)
-    c = tl.sum(e * tl.where(inside, x - m, 0.0), 0)
-    mb = tl.max(xb, 0)
-    sb = tl.sum(tl.where(inside, tl.exp(xb - mb), 0.0), 0)
+    c = tl.sum(e * tl.where(finite, x - m, 0.0), 0)
+    if BF16_SC:
+        xb = x.to(tl.bfloat16).to(tl.float32)
+        finite_b = inside & (xb > -float("inf"))
+        mb = tl.max(xb, 0)
+        sb = tl.sum(tl.where(finite_b, tl.exp(xb - mb), 0.0), 0)
+    else:
+        mb = m
+        sb = s
     arg = tl.min(tl.where((x == m) & inside, col, 2147483647), 0)
     gmax = m
     gidx = arg
@@ -84,9 +91,10 @@ def _combine(
     Entropy,
     Argmax,
     Sample,
-    LseB,
+    LseSC,
     TILES: tl.constexpr,
     TPOW: tl.constexpr,
+    BF16_SC: tl.constexpr,
 ):
     row = tl.program_id(0)
     t = tl.arange(0, TPOW)
@@ -95,8 +103,6 @@ def _combine(
     m = tl.load(base + 0, ok, other=-float("inf"))
     s = tl.load(base + 1, ok, other=0.0)
     c = tl.load(base + 2, ok, other=0.0)
-    mb = tl.load(base + 3, ok, other=-float("inf"))
-    sb = tl.load(base + 4, ok, other=0.0)
     arg = tl.load(base + 5, ok, other=0.0)
     g = tl.load(base + 6, ok, other=-float("inf"))
     gi = tl.load(base + 7, ok, other=0.0)
@@ -111,21 +117,27 @@ def _combine(
     tl.store(
         Sample + row, tl.min(tl.where((g == g_max) & ok, gi, 3.0e9), 0).to(tl.int64)
     )
-    mb_max = tl.max(mb, 0)
-    sb_sum = tl.sum(sb * tl.where(ok, tl.exp(mb - mb_max), 0.0), 0)
-    tl.store(LseB + row, mb_max + tl.log(sb_sum))
+    if BF16_SC:
+        mb = tl.load(base + 3, ok, other=-float("inf"))
+        sb = tl.load(base + 4, ok, other=0.0)
+        mb_max = tl.max(mb, 0)
+        sb_sum = tl.sum(sb * tl.where(ok, tl.exp(mb - mb_max), 0.0), 0)
+        tl.store(LseSC + row, mb_max + tl.log(sb_sum))
+    else:
+        tl.store(LseSC + row, m_max + tl.log(s_sum))
 
 
 @triton.jit
 def _write_probs(
     Logits,
     Temperature,
-    LseB,
+    LseSC,
     Probs,
     V: tl.constexpr,
     VS: tl.constexpr,
     START: tl.constexpr,
     BLOCK: tl.constexpr,
+    BF16_SC: tl.constexpr,
 ):
     row, tile = tl.program_id(0), tl.program_id(1)
     col = tile * BLOCK + tl.arange(0, BLOCK)
@@ -133,9 +145,76 @@ def _write_probs(
     x = tl.load(Logits + row.to(tl.int64) * V + START + col, inside, other=0.0).to(
         tl.float32
     )
-    xb = (x / tl.load(Temperature + row)).to(tl.bfloat16).to(tl.float32)
-    p = tl.exp(xb - tl.load(LseB + row))
+    scaled = x / tl.load(Temperature + row)
+    if BF16_SC:
+        scaled = scaled.to(tl.bfloat16).to(tl.float32)
+    p = tl.exp(scaled - tl.load(LseSC + row))
     tl.store(Probs + row.to(tl.int64) * VS + col, p.to(Probs.dtype.element_ty), inside)
+
+
+def _sample_fused_impl(
+    logits,
+    temperature,
+    seeds,
+    offsets,
+    slots,
+    b,
+    partials,
+    *,
+    sample,
+    conditioning_dtype,
+    vocab_start,
+    vocab_end,
+    bf16_sc,
+):
+    rows, v = logits.shape
+    tiles = triton.cdiv(v, TILE)
+    if partials.shape[0] < rows or partials.shape[1] != tiles * 8:
+        raise ValueError("Partials buffer shape mismatch for fused sampler")
+    entropy = torch.empty(rows, device=logits.device, dtype=torch.float32)
+    argmax = torch.empty(rows, device=logits.device, dtype=torch.int64)
+    drawn = torch.empty_like(argmax)
+    lse_sc = torch.empty_like(entropy)
+    _stats_tiles[(rows, tiles)](
+        logits,
+        temperature,
+        seeds,
+        offsets,
+        slots,
+        partials,
+        b,
+        v,
+        tiles,
+        TILE,
+        sample,
+        bf16_sc,
+        num_warps=8,
+    )
+    _combine[(rows,)](
+        partials,
+        entropy,
+        argmax,
+        drawn,
+        lse_sc,
+        tiles,
+        triton.next_power_of_2(tiles),
+        bf16_sc,
+    )
+    vs = vocab_end - vocab_start
+    probs = torch.empty(rows, vs, device=logits.device, dtype=conditioning_dtype)
+    _write_probs[(rows, triton.cdiv(vs, TILE))](
+        logits,
+        temperature,
+        lse_sc,
+        probs,
+        v,
+        vs,
+        vocab_start,
+        TILE,
+        bf16_sc,
+        num_warps=8,
+    )
+    return entropy, argmax, drawn if sample else argmax, probs
 
 
 def res_sample_fused(
@@ -152,35 +231,49 @@ def res_sample_fused(
     vocab_start,
     vocab_end,
 ):
-    """Return entropy, argmax, predicted (Gumbel draw if sample), and local_probs."""
-    rows, v = logits.shape
-    tiles = triton.cdiv(v, TILE)
-    if partials.shape[0] < rows or partials.shape[1] != tiles * 8:
-        raise ValueError("Partials buffer shape mismatch for res_sample_fused")
-    entropy = torch.empty(rows, device=logits.device, dtype=torch.float32)
-    argmax = torch.empty(rows, device=logits.device, dtype=torch.int64)
-    drawn = torch.empty_like(argmax)
-    lse_b = torch.empty_like(entropy)
-    _stats_tiles[(rows, tiles)](
+    """RES fused sampler: bf16-cast self-conditioning softmax matching HF oracle."""
+    return _sample_fused_impl(
         logits,
         temperature,
         seeds,
         offsets,
         slots,
-        partials,
         b,
-        v,
-        tiles,
-        TILE,
-        sample,
-        num_warps=8,
+        partials,
+        sample=sample,
+        conditioning_dtype=conditioning_dtype,
+        vocab_start=vocab_start,
+        vocab_end=vocab_end,
+        bf16_sc=True,
     )
-    _combine[(rows,)](
-        partials, entropy, argmax, drawn, lse_b, tiles, triton.next_power_of_2(tiles)
+
+
+def stock_sample_fused(
+    logits,
+    temperature,
+    seeds,
+    offsets,
+    slots,
+    b,
+    partials,
+    *,
+    sample,
+    conditioning_dtype,
+    vocab_start,
+    vocab_end,
+):
+    """Stock DiffusionGemma fused sampler: fp32 softmax matching stock sampler."""
+    return _sample_fused_impl(
+        logits,
+        temperature,
+        seeds,
+        offsets,
+        slots,
+        b,
+        partials,
+        sample=sample,
+        conditioning_dtype=conditioning_dtype,
+        vocab_start=vocab_start,
+        vocab_end=vocab_end,
+        bf16_sc=False,
     )
-    vs = vocab_end - vocab_start
-    probs = torch.empty(rows, vs, device=logits.device, dtype=conditioning_dtype)
-    _write_probs[(rows, triton.cdiv(vs, TILE))](
-        logits, temperature, lse_b, probs, v, vs, vocab_start, TILE, num_warps=8
-    )
-    return entropy, argmax, drawn if sample else argmax, probs
