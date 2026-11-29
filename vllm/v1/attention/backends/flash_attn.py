@@ -78,6 +78,27 @@ from vllm.v1.worker.cp_utils import (
 logger = init_logger(__name__)
 
 
+@functools.lru_cache(maxsize=1)
+def _fa4_local_mask_mod_supported() -> bool:
+    """Return True if FA4 applies mask_mod when window_size (is_local) is set.
+
+    FA4's SM90 kernel in vLLM 0.29.0 passes ``mask_local=self.is_local`` into
+    ``mask.py:apply_mask``, whose ``mask_mod`` branch requires ``not mask_local``
+    and therefore silently drops ``mask_mod`` on sliding-window layers.
+    """
+    cap = current_platform.get_device_capability()
+    if cap is None or cap.major != 9:
+        return True
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.find_spec("vllm.vllm_flash_attn.cute.flash_fwd_sm90")
+    if spec is None or not spec.origin:
+        return False
+    src = Path(spec.origin).read_text()
+    return "mask_local=self.is_local,\n" not in src
+
+
 class FlashAttentionBackend(AttentionBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
@@ -1132,8 +1153,18 @@ class FlashAttentionImpl(AttentionImpl):
                         and self.sliding_window is not None
                         and self.sliding_window[0] >= 0
                     ):
-                        left = self.sliding_window[0]
-                        sliding_window_size = [left, left]
+                        if _fa4_local_mask_mod_supported():
+                            left = self.sliding_window[0]
+                            sliding_window_size = [left, left]
+                        else:
+                            logger.warning_once(
+                                "Disabling FA4 SM90 sliding-window KV block bound "
+                                "for RES mm_prefix mask_mod because bundled "
+                                "flash_fwd_sm90.py suppresses mask_mod when "
+                                "mask_local=True. Patch flash_fwd_sm90.py to "
+                                "mask_local=self.is_local and self.mask_mod is None "
+                                "for full SWA speed."
+                            )
 
                 # R-SWA: use CuTE-DSL mask_mod on FA4 for exact token-level
                 # mask without block-size approximation.  The mask_mod encodes
