@@ -291,6 +291,9 @@ class FlashAttentionMetadata:
     # Shape: (num_actual_tokens, 2) int32, absolute [start, end] bounds;
     # (-1, -1) for query tokens outside every multimodal range.
     mm_prefix_query_range_tensor: torch.Tensor | None = None
+    # RES (diffusion_gemma): keep the layer's sliding window as a symmetric
+    # KV-block bound when using the mm_prefix range mask.
+    res_keep_window: bool = False
 
     # Reference Sliding Window Attention (R-SWA) fields.
     # rswa_prefix_lens:  per-request prompt lengths [num_reqs], int32, CUDA.
@@ -718,7 +721,14 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         scheduler_metadata = self._store_scheduler_metadata(scheduler_metadata)
 
         if isinstance(causal, torch.Tensor) and causal.dtype != torch.int32:
-            causal = causal.to(torch.int32)
+            buf = getattr(self, "_causal_i32", None)
+            if buf is None or buf.numel() < causal.numel():
+                buf = torch.zeros(
+                    max(causal.numel(), 1024), dtype=torch.int32, device=causal.device
+                )
+                self._causal_i32 = buf
+            buf[: causal.numel()].copy_(causal)
+            causal = buf[: causal.numel()]
 
         attn_metadata = FlashAttentionMetadata(
             num_actual_tokens=num_actual_tokens,
@@ -1117,6 +1127,13 @@ class FlashAttentionImpl(AttentionImpl):
                     # the built-in causal path shorts out / clips the mask_mod.
                     causal = False
                     sliding_window_size = None
+                    if (
+                        attn_metadata.res_keep_window
+                        and self.sliding_window is not None
+                        and self.sliding_window[0] >= 0
+                    ):
+                        left = self.sliding_window[0]
+                        sliding_window_size = [left, left]
 
                 # R-SWA: use CuTE-DSL mask_mod on FA4 for exact token-level
                 # mask without block-size approximation.  The mask_mod encodes

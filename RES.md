@@ -21,6 +21,12 @@ linearly with canvas position from `t_min` (0.4) to `t_max` (0.8).
 `commit_argmax` optionally finalizes selected prefixes deterministically while
 keeping stochastic canvas updates.
 
+Both **FlashAttention 4 (`FLASH_ATTN`, recommended on Hopper/Blackwell)** via
+PrefixLM per-token range masks and **Triton (`TRITON_ATTN`)** are supported.
+When `res_gpu_rng=True` and `res_sampler_impl="fused"`, RES uses a two-pass
+fused Triton logits kernel (`diffusion_gemma_res_fused.py`) and pinned UVA
+staging so per-step latency matches or beats stock DiffusionGemma.
+
 ## Key options (`DiffusionConfig`)
 
 | Option | Default | Description |

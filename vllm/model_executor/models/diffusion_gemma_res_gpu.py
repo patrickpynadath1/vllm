@@ -313,6 +313,7 @@ class RESGPUWorkspace:
         self.next_offsets = torch.empty_like(self.slots)
         self.sample_scores = torch.empty(n * b, triton.cdiv(v, 4096), device=device)
         self.sample_choices = torch.empty_like(self.sample_scores, dtype=torch.int64)
+        self.partials = torch.empty(n * b, triton.cdiv(v, 4096) * 8, device=device)
         self.logits = (
             torch.empty(n * b, v, device=device, dtype=torch.float32)
             if sampler.res_config.res_sampler_cudagraphs
@@ -322,10 +323,8 @@ class RESGPUWorkspace:
         self.outputs = None
 
     def compute(self, logits):
-        from .diffusion_gemma_res_batched import (
-            res_route,
-            res_statistics_fused,
-        )
+        from .diffusion_gemma_res_batched import res_route
+        from .diffusion_gemma_res_fused import res_sample_fused
 
         sampler, owner = self.sampler, self.owner
         cfg, states = sampler.res_config, sampler.diffusion_states
@@ -352,25 +351,20 @@ class RESGPUWorkspace:
                 / states.max_denoising_steps
             )
             temperature = temperature.repeat_interleave(b)
-        entropy, predicted, local_probs = res_statistics_fused(
+        entropy, argmax, predicted, local_probs = res_sample_fused(
             logits,
             temperature,
+            owner.seeds,
+            owner.offsets,
+            self.slots,
+            b,
+            self.partials,
+            sample=not cfg.greedy,
             conditioning_dtype=sampler.embed_weight.dtype,
             vocab_start=sampler.sc_vocab_start,
             vocab_end=sampler.sc_vocab_end,
         )
-        argmax_tokens = predicted.view(-1, b)
-        if not cfg.greedy:
-            predicted = res_categorical(
-                logits,
-                temperature,
-                owner.seeds,
-                owner.offsets,
-                self.slots,
-                b,
-                self.sample_scores,
-                self.sample_choices,
-            )
+        argmax_tokens = argmax.view(-1, b)
         tokens, accepted, _valid, pending, steps, _gather = res_route(
             old,
             states.res_accepted[self.slots],

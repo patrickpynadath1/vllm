@@ -30,6 +30,7 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
+from vllm.triton_utils import tl, triton
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -769,6 +770,33 @@ class DiffusionGemmaRequestStates:
         self.self_conditioning_embeds[slot_idx] = 0
 
 
+@triton.jit
+def _res_ranges_kernel(
+    qsl_ptr,
+    seq_lens_ptr,
+    prefix_ptr,
+    out_ptr,
+    num_reqs,
+    num_tokens,
+    BLOCK: tl.constexpr,
+):
+    t = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = t < num_tokens
+    live = valid & (num_reqs > 0)
+    req = tl.zeros([BLOCK], dtype=tl.int32)
+    for r in range(1, num_reqs):
+        req = tl.where(t >= tl.load(qsl_ptr + r).to(tl.int32), r, req)
+    q0 = tl.load(qsl_ptr + req, mask=live, other=0).to(tl.int32)
+    q1 = tl.load(qsl_ptr + req + 1, mask=live, other=0).to(tl.int32)
+    length = q1 - q0
+    ctx = tl.load(seq_lens_ptr + req, mask=live, other=0).to(tl.int32) - length
+    m = tl.load(prefix_ptr + req, mask=live, other=0).to(tl.int32)
+    total = tl.load(qsl_ptr + num_reqs).to(tl.int32)
+    free = live & (t - q0 >= m) & (t < total)
+    tl.store(out_ptr + 2 * t, tl.where(free, ctx + m, -1), mask=valid)
+    tl.store(out_ptr + 2 * t + 1, tl.where(free, ctx + length - 1, -1), mask=valid)
+
+
 class DiffusionGemmaModelState(ModelState):
     """ModelState for DiffusionGemma.
 
@@ -848,6 +876,9 @@ class DiffusionGemmaModelState(ModelState):
         )
         self._encode_prefix_buf = torch.zeros(
             self.max_num_reqs, dtype=torch.int32, device=device
+        )
+        self._res_query_ranges = torch.full(
+            (self.max_num_tokens, 2), -1, dtype=torch.int32, device=device
         )
 
         # Persistent inputs_embeds buffer — required so FULL CUDA graph
@@ -1089,13 +1120,6 @@ class DiffusionGemmaModelState(ModelState):
                 self.diffusion_states.encode_prefix_len[slots],
             )
             encode_prefix[actual_num_reqs:] = 0
-            for idx in range(actual_num_reqs):
-                start, end = input_batch.query_start_loc_np[idx : idx + 2]
-                local = torch.arange(int(end - start), device=slot_mappings.device)
-                # In-place: the runner's per-layer mappings are views of this buffer.
-                slot_mappings[:, start:end].masked_fill_(
-                    local[None, :] >= encode_prefix[idx], -1
-                )
 
         metadata = build_attn_metadata(
             attn_groups=attn_groups,
@@ -1113,13 +1137,56 @@ class DiffusionGemmaModelState(ModelState):
             for_cudagraph_capture=for_capture,
         )
         if self.res:
+            from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
             from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadata
 
-            for item in metadata.values():
-                if not isinstance(item, TritonAttentionMetadata):
-                    raise ValueError("RES requires TRITON_ATTN")
-                item.encode_prefix_len = encode_prefix
+            kinds = {type(item) for item in metadata.values()}
+            if kinds == {TritonAttentionMetadata}:
+                for idx in range(actual_num_reqs):
+                    start, end = input_batch.query_start_loc_np[idx : idx + 2]
+                    local = torch.arange(
+                        int(end - start), device=slot_mappings.device
+                    )
+                    # In-place: the runner's per-layer mappings are views of this buffer.
+                    slot_mappings[:, start:end].masked_fill_(
+                        local[None, :] >= encode_prefix[idx], -1
+                    )
+                for item in metadata.values():
+                    item.encode_prefix_len = encode_prefix
+            elif kinds == {FlashAttentionMetadata}:
+                ranges = self._fill_res_query_ranges(
+                    input_batch, encode_prefix, actual_num_reqs, num_tokens
+                )
+                for item in metadata.values():
+                    item.causal = True
+                    item.mm_prefix_query_range_tensor = ranges
+                    item.res_keep_window = True
+            else:
+                raise ValueError(
+                    f"RES requires TRITON_ATTN or FLASH_ATTN, got {kinds}"
+                )
         return metadata
+
+    def _fill_res_query_ranges(
+        self,
+        input_batch: Any,
+        encode_prefix: torch.Tensor,
+        num_reqs: int,
+        num_tokens: int,
+    ) -> torch.Tensor:
+        """Per-token [start, end] bidirectional range: rows >= m see the canvas tail."""
+        buf = self._res_query_ranges[:num_tokens]
+        block = 256
+        _res_ranges_kernel[(triton.cdiv(num_tokens, block),)](
+            input_batch.query_start_loc,
+            input_batch.seq_lens,
+            encode_prefix,
+            buf,
+            num_reqs,
+            num_tokens,
+            block,
+        )
+        return buf
 
     num_new_sampled_tokens_per_step: int = 0
 
@@ -1662,8 +1729,15 @@ class DiffusionSampler:
         if np.any(counts[decode_np] != b):
             raise ValueError("RES requires exactly B decode queries")
         slots_np = input_batch.idx_mapping_np[decode_np]
-        slots = torch.as_tensor(slots_np, device=logits.device, dtype=torch.long)
-        decode = torch.as_tensor(decode_np, device=logits.device, dtype=torch.long)
+        if hasattr(self, "_decode_slots") and self._decode_slots is not None:
+            k = len(decode_np)
+            self._decode_slots.np[:k] = slots_np
+            self._decode_idx.np[:k] = decode_np
+            slots = self._decode_slots.copy_to_uva(k)[:k]
+            decode = self._decode_idx.copy_to_uva(k)[:k]
+        else:
+            slots = torch.as_tensor(slots_np, device=logits.device, dtype=torch.long)
+            decode = torch.as_tensor(decode_np, device=logits.device, dtype=torch.long)
         if self._res_gpu_state is not None:
             self._sampled[:n].zero_()
             self._num_sampled[:n].zero_()
