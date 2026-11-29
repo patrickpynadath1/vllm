@@ -31,12 +31,12 @@ def res_statistics(
 res_statistics_fused = torch.compile(
     res_statistics,
     fullgraph=True,
-    dynamic=False,
+    dynamic=True,
     options={"emulate_precision_casts": True},
 )
 
 
-@torch.compile(fullgraph=True, dynamic=False)
+@torch.compile(fullgraph=True, dynamic=True)
 def res_route(
     tokens,
     accepted,
