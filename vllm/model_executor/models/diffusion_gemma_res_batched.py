@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Batched REDD math; the eager transition remains the oracle.
+"""Batched RES math; the eager transition remains the oracle.
 
 Random tokens are supplied by the caller to preserve each request's exact
 PyTorch generator consumption. No data-dependent host reads occur here.
@@ -9,7 +9,7 @@ PyTorch generator consumption. No data-dependent host reads occur here.
 import torch
 
 
-def redd_statistics(
+def res_statistics(
     logits, temperature, *, conditioning_dtype, vocab_start, vocab_end
 ):
     scaled = logits.float() / temperature[:, None]
@@ -28,8 +28,8 @@ def redd_statistics(
     return entropy, predicted, local_probs
 
 
-redd_statistics_fused = torch.compile(
-    redd_statistics,
+res_statistics_fused = torch.compile(
+    res_statistics,
     fullgraph=True,
     dynamic=False,
     options={"emulate_precision_casts": True},
@@ -37,7 +37,7 @@ redd_statistics_fused = torch.compile(
 
 
 @torch.compile(fullgraph=True, dynamic=False)
-def redd_route(
+def res_route(
     tokens,
     accepted,
     entropy,
