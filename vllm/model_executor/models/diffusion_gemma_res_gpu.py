@@ -319,6 +319,12 @@ class RESGPUWorkspace:
             if sampler.res_config.res_sampler_cudagraphs
             else None
         )
+        cfg = sampler.res_config
+        self._pos_temperature = (
+            torch.linspace(cfg.t_min, cfg.t_max, b, device=device).repeat(n)
+            if cfg.res_temperature_schedule == "position"
+            else None
+        )
         self.graph = None
         self.outputs = None
 
@@ -342,9 +348,8 @@ class RESGPUWorkspace:
             self.next_offsets,
             sampler.vocab_size,
         )
-        if cfg.res_temperature_schedule == "position":
-            temperature = torch.linspace(cfg.t_min, cfg.t_max, b, device=logits.device)
-            temperature = temperature.repeat(logits.shape[0] // b)
+        if self._pos_temperature is not None:
+            temperature = self._pos_temperature
         else:
             temperature = cfg.t_min + (cfg.t_max - cfg.t_min) * (
                 (states.max_denoising_steps - torch.where(m > 0, 0, step))

@@ -1002,6 +1002,15 @@ class DiffusionGemmaModelState(ModelState):
         self._encode_prefix_buf = torch.zeros(
             self.max_num_reqs, dtype=torch.int32, device=device
         )
+        self._res_dc_buf = torch.zeros(
+            self.max_num_reqs, dtype=torch.int32, device=device
+        )
+        self._canvas_pos = torch.arange(canvas_length, device=device)
+        self._sc_decode_slots = (
+            UvaBackedTensor(self.max_num_reqs, dtype=torch.int64)
+            if device.type == "cuda"
+            else None
+        )
         self._res_query_ranges = torch.full(
             (self.max_num_tokens, 2), -1, dtype=torch.int32, device=device
         )
@@ -1120,12 +1129,39 @@ class DiffusionGemmaModelState(ModelState):
         inputs_embeds: torch.Tensor,
         sc_embeds: torch.Tensor,
     ) -> None:
-        # One self-conditioning MLP call per decode request, over that request's
-        # query span [start, end) = its canvas. The span is the full canvas (CL)
-        # or, for the final canvas truncated near max_model_len, fewer than CL
-        # positions. sc_embeds already holds probs @ embed_weight from the prior
-        # denoise step, masked to zero by the sampler for slots not denoising
-        # this step; only the MLP runs here. CPU metadata -> no GPU syncs.
+        # Batch full-canvas contiguous decode spans into one self-conditioning MLP
+        # call (eliminating per-request kernel launches); fall back per request for
+        # non-contiguous or truncated canvases near max_model_len.
+        n = len(decode_slots_np)
+        if n == 0:
+            return
+        cl = self.diffusion_states.canvas_length
+        starts = query_start_loc_np[decode_idx_np]
+        ends = query_start_loc_np[decode_idx_np + 1]
+        start0 = int(starts[0])
+        if (
+            int(ends[-1]) - start0 == n * cl
+            and np.all(ends - starts == cl)
+            and np.all(starts[1:] == ends[:-1])
+        ):
+            if self._sc_decode_slots is not None:
+                self._sc_decode_slots.np[:n] = decode_slots_np
+                slots = self._sc_decode_slots.copy_to_uva(n)[:n]
+            else:
+                slots = torch.as_tensor(
+                    decode_slots_np, device=inputs_embeds.device, dtype=torch.long
+                )
+            block = inputs_embeds[start0 : start0 + n * cl]
+            soft = sc_embeds[slots].reshape(n * cl, -1).to(block.dtype)
+            conditioned = self.model.self_conditioning(block, soft)
+            if self.res:
+                m = self.diffusion_states.encode_prefix_len[slots]
+                causal_rows = (self._canvas_pos[None, :] < m[:, None]).reshape(-1, 1)
+                block.copy_(torch.where(causal_rows, block, conditioned))
+            else:
+                block.copy_(conditioned)
+            return
+
         for slot, idx in zip(decode_slots_np.tolist(), decode_idx_np.tolist()):
             start = int(query_start_loc_np[idx])
             end = int(query_start_loc_np[idx + 1])
@@ -1136,7 +1172,7 @@ class DiffusionGemmaModelState(ModelState):
             )
             if self.res:
                 causal_rows = (
-                    torch.arange(end - start, device=inputs_embeds.device)
+                    self._canvas_pos[: end - start]
                     < self.diffusion_states.encode_prefix_len[slot]
                 )
                 inputs_embeds[canvas] = torch.where(
@@ -1279,13 +1315,36 @@ class DiffusionGemmaModelState(ModelState):
                 for item in metadata.values():
                     item.encode_prefix_len = encode_prefix
             elif kinds == {FlashAttentionMetadata}:
-                ranges = self._fill_res_query_ranges(
-                    input_batch, encode_prefix, actual_num_reqs, num_tokens
+                from vllm.v1.attention.backends.flash_attn import (
+                    _fa4_r2p_prefix_causal_supported,
                 )
-                for item in metadata.values():
-                    item.causal = True
-                    item.mm_prefix_query_range_tensor = ranges
-                    item.res_keep_window = True
+
+                if _fa4_r2p_prefix_causal_supported():
+                    if self._res_dc_buf.numel() < num_reqs:
+                        self._res_dc_buf = torch.zeros(
+                            max(self.max_num_reqs, num_reqs),
+                            dtype=torch.int32,
+                            device=encode_prefix.device,
+                        )
+                    dc = self._res_dc_buf[:num_reqs]
+                    m_act = encode_prefix[:actual_num_reqs]
+                    dc[:actual_num_reqs] = torch.where(
+                        m_act >= lengths,
+                        torch.ones_like(m_act),
+                        torch.where(m_act > 0, m_act + 2, torch.zeros_like(m_act)),
+                    )
+                    if actual_num_reqs < num_reqs:
+                        dc[actual_num_reqs:] = 0
+                    for item in metadata.values():
+                        item.causal = dc
+                else:
+                    ranges = self._fill_res_query_ranges(
+                        input_batch, encode_prefix, actual_num_reqs, num_tokens
+                    )
+                    for item in metadata.values():
+                        item.causal = True
+                        item.mm_prefix_query_range_tensor = ranges
+                        item.res_keep_window = True
             else:
                 raise ValueError(
                     f"RES requires TRITON_ATTN or FLASH_ATTN, got {kinds}"

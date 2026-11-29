@@ -99,6 +99,25 @@ def _fa4_local_mask_mod_supported() -> bool:
     return "mask_local=self.is_local,\n" not in src
 
 
+@functools.lru_cache(maxsize=1)
+def _fa4_r2p_prefix_causal_supported() -> bool:
+    """Return True if FA4 SM90 dynamic_causal supports ``2 + m`` prefix-causal."""
+    cap = current_platform.get_device_capability()
+    if cap is None or cap.major != 9:
+        return False
+    import importlib.util
+    from pathlib import Path
+
+    mask_spec = importlib.util.find_spec("vllm.vllm_flash_attn.cute.mask")
+    fwd_spec = importlib.util.find_spec("vllm.vllm_flash_attn.cute.flash_fwd_sm90")
+    if not mask_spec or not mask_spec.origin or not fwd_spec or not fwd_spec.origin:
+        return False
+    return (
+        "self.dynamic_causal - 2" in Path(mask_spec.origin).read_text()
+        and "if psc != 1:" in Path(fwd_spec.origin).read_text()
+    )
+
+
 class FlashAttentionBackend(AttentionBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
