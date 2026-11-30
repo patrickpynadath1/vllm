@@ -86,6 +86,8 @@ vllm serve RedHatAI/diffusiongemma-26B-A4B-it-FP8-dynamic \
 
 ### 5-Seed Quality & Wall-Clock Speedup (BF16, `B=8`, 60k max tokens, thinking mode)
 
+![5-Seed Quality vs Throughput on GPQA Diamond, LiveCodeBench v6, and IFEval Thinking](https://raw.githubusercontent.com/patrickpynadath1/res-evals/main/runs/h200_batch/plots/evals_quality_vs_speed.png)
+
 | Benchmark | Stock | Unified EB | Rolling (RES) | RES vs Unified EB | RES vs Stock |
 |---|---|---|---|---|---|
 | **GPQA Diamond** (`198 × 5`) | `69.5% ± 1.3%` · 1,384 tok/s | `69.1% ± 0.6%` · 1,876 tok/s | **`68.7% ± 1.2%` · 2,706 tok/s** (23.7 TPF) | **1.44× tok/s** (1.53× wall) | **2.51× wall** *(0 vs 18 loops)* |
@@ -96,6 +98,10 @@ vllm serve RedHatAI/diffusiongemma-26B-A4B-it-FP8-dynamic \
 
 ### PG-19 Batch Scaling (1× H200, 8,192 output tokens, 3-run means)
 
+![PG-19 FP8 Batch Scaling (B=1 to 64)](https://raw.githubusercontent.com/patrickpynadath1/res-evals/main/runs/h200_batch/plots/pg19_fp8.png)
+
+![PG-19 BF16 Batch Scaling (B=1 to 64)](https://raw.githubusercontent.com/patrickpynadath1/res-evals/main/runs/h200_batch/plots/pg19_bf16.png)
+
 | Precision | Batch Size | Stock (17.5 TPF) | Rolling (RES, 25.3 TPF) | Speedup vs Stock | Step Time (Stock vs RES) |
 |---|---:|---:|---:|---:|---|
 | **FP8** | `B=1` | 1,686 tok/s | **2,142 tok/s** | **1.27×** *(1.37× vs unpatched)* | 10.4 ms vs 11.8 ms |
@@ -104,6 +110,13 @@ vllm serve RedHatAI/diffusiongemma-26B-A4B-it-FP8-dynamic \
 | **BF16** | `B=1` | 1,596 tok/s | **1,917 tok/s** | **1.20×** *(1.40× vs unpatched)* | 11.0 ms vs 13.2 ms |
 | **BF16** | `B=16` | 2,574 tok/s | **3,605 tok/s** | **1.40×** | 106.1 ms vs 107.9 ms (+1.7%) |
 | **BF16** | `B=64` | 2,722 tok/s | **3,805 tok/s** | **1.40×** *(1.45× vs unpatched)* | 398.0 ms vs 404.0 ms (+1.5%) |
+
+<details>
+<summary>12-Arm IFEval Thinking Ablation (BF16, B=16)</summary>
+
+![12-Arm IFEval Thinking Ablation](https://raw.githubusercontent.com/patrickpynadath1/res-evals/main/runs/h200_batch/plots/ifeval_12arm_ablation.png)
+
+</details>
 
 ---
 
