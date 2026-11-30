@@ -54,7 +54,6 @@ def res_step(
     current = tokens[m:]
     old_accepted = accepted[m:]
     step = 0 if m else step
-    probs = logits.new_zeros((b, vocab), dtype=torch.float32)
     valid = torch.zeros(b, dtype=torch.bool, device=tokens.device)
     pending = torch.zeros((), dtype=torch.int32, device=tokens.device)
     if m == b:
@@ -67,7 +66,7 @@ def res_step(
                 generator=generator,
             ),
             torch.zeros_like(accepted),
-            probs,
+            logits.new_zeros((1, 1), dtype=torch.float32).expand(b, vocab),
             valid,
             pending,
             0,
@@ -134,6 +133,7 @@ def res_step(
         ).min()
         pending = torch.minimum(pending, first_stop.to(pending.dtype))
     # The HF adapter casts saved logits to the embedding dtype before softmax.
+    probs = logits.new_zeros((b, vocab), dtype=torch.float32)
     probs[: b - m] = scaled.to(conditioning_dtype).softmax(-1, dtype=torch.float32)
     valid[: b - m] = True
     refill = torch.randint(

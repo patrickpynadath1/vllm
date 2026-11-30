@@ -434,9 +434,7 @@ def kernel_unified_attention(
         max_seq_prefix_len = tl.where(has_suffix, seq_len, context_len + qhi + 1)
         first_key = 0
         if SLIDING_WINDOW > 0:
-            first_key = tl.maximum(
-                0, context_len + tl.minimum(qlo, encode_prefix) - SLIDING_WINDOW + 1
-            )
+            first_key = tl.maximum(0, context_len + qlo - SLIDING_WINDOW + 1)
         loop_lo = first_key // TILE_SIZE
         loop_hi = cdiv_fn(max_seq_prefix_len, TILE_SIZE)
         if IS_3D:
@@ -592,11 +590,9 @@ def kernel_unified_attention(
             prefix_allowed = seq_offset[None, :] <= query_abs_pos
             suffix_allowed = seq_offset[None, :] < seq_len
             if SLIDING_WINDOW > 0:
-                prefix_allowed &= seq_offset[None, :] > query_abs_pos - SLIDING_WINDOW
-                suffix_allowed &= (
-                    seq_offset[None, :]
-                    >= context_len + encode_prefix - SLIDING_WINDOW + 1
-                )
+                in_window = seq_offset[None, :] > query_abs_pos - SLIDING_WINDOW
+                prefix_allowed &= in_window
+                suffix_allowed &= in_window
             seq_mask = tl.where(prefix_row, prefix_allowed, suffix_allowed)
 
         # S : (BLOCK_M, TILE_SIZE)

@@ -6,69 +6,7 @@ import torch
 
 from vllm.triton_utils import tl, triton
 
-
-@triton.jit
-def _sample_tiles(
-    Logits,
-    Temperature,
-    Seeds,
-    Offsets,
-    Slots,
-    Scores,
-    Choices,
-    B: tl.constexpr,
-    V: tl.constexpr,
-    TILES: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    row, tile = tl.program_id(0), tl.program_id(1)
-    slot = tl.load(Slots + row // B)
-    # Separate the categorical stream from uniform refill draws. Absolute
-    # vocabulary coordinates make draws independent of tile/batch layout.
-    seed = tl.load(Seeds + slot).to(tl.uint64) ^ 0x9E3779B97F4A7C15
-    offset = tl.load(Offsets + slot).to(tl.uint64)
-    col = tile * BLOCK + tl.arange(0, BLOCK)
-    index = (row % B).to(tl.uint64) * V + col.to(tl.uint64)
-    bits, _, _, _ = tl.random.philox(
-        seed,
-        index.to(tl.uint32),
-        (index >> 32).to(tl.uint32),
-        offset.to(tl.uint32),
-        (offset >> 32).to(tl.uint32),
-    )
-    u = tl.minimum(
-        (bits.to(tl.float32) + 0.5) * 2.3283064365386963e-10, 0.9999999403953552
-    )
-    value = tl.load(Logits + row * V + col, col < V, other=-float("inf")).to(tl.float32)
-    temperature = tl.load(Temperature + row)
-    score = value / temperature - tl.log(-tl.log(u))
-    maximum = tl.max(score, 0)
-    winner = tl.min(tl.where((score == maximum) & (col < V), col, 2147483647), 0)
-    tl.store(Scores + row * TILES + tile, maximum)
-    tl.store(Choices + row * TILES + tile, winner)
-
-
-def res_categorical(logits, temperature, seeds, offsets, slots, b, scores, choices):
-    """Gumbel-max categorical draws without a full-vocabulary noise buffer.
-
-    Distribution matches softmax(logits / temperature); the RNG stream is
-    intentionally independent of PyTorch multinomial's implementation.
-    """
-    v = logits.shape[-1]
-    _sample_tiles[(logits.shape[0], scores.shape[1])](
-        logits,
-        temperature,
-        seeds,
-        offsets,
-        slots,
-        scores,
-        choices,
-        b,
-        v,
-        scores.shape[1],
-        4096,
-    )
-    return choices.gather(1, scores.argmax(-1, keepdim=True)).squeeze(-1)
+from .diffusion_gemma_res_fused import TILE
 
 
 @triton.jit
@@ -160,24 +98,27 @@ def _finish(
     TOKEN_BLOCK: tl.constexpr,
 ):
     row, tile = tl.program_id(0), tl.program_id(1)
-    slot = tl.load(Slots + row)
+    row64 = row.to(tl.int64)
+    slot = tl.load(Slots + row).to(tl.int64)
     m = tl.load(M + row)
+    m64 = m.to(tl.int64)
     x = tile * BLOCK + tl.arange(0, BLOCK)
-    q, h = x // H, x % H
-    valid = q < B - m
-    soft = tl.load(Soft + (row * B + q + m) * H + h, (x < B * H) & valid, other=0).to(
-        tl.float32
-    )
+    x64 = x.to(tl.int64)
+    q, h = x64 // H, x64 % H
+    valid = q < B - m64
+    soft = tl.load(
+        Soft + (row64 * B + q + m64) * H + h, (x < B * H) & valid, other=0
+    ).to(tl.float32)
     scale = tl.load(Normalizer).to(tl.float32)
     # Eager multiplies BF16 soft embeddings and rounds before float32 storage.
     soft = (soft * scale).to(Soft.dtype.element_ty)
-    tl.store(StateSoft + (slot * B) * H + x, soft, x < B * H)
+    tl.store(StateSoft + (slot * B) * H + x64, soft, x < B * H)
     if tile == 0:
         pos = tl.arange(0, TOKEN_BLOCK)
-        token = tl.load(Tokens + row * B + pos, pos < B, other=0)
-        old = tl.load(Old + row * B + pos, pos < B, other=0)
-        accepted = tl.load(Accepted + row * B + pos, pos < B, other=0)
-        decode = tl.load(Decode + row)
+        token = tl.load(Tokens + row64 * B + pos, pos < B, other=0)
+        old = tl.load(Old + row64 * B + pos, pos < B, other=0)
+        accepted = tl.load(Accepted + row64 * B + pos, pos < B, other=0)
+        decode = tl.load(Decode + row).to(tl.int64)
         tl.store(Canvas + slot * B + pos, token, pos < B)
         tl.store(Draft + slot * DRAFT_STRIDE + pos, token, pos < B)
         tl.store(StateAccepted + slot * B + pos, accepted, pos < B)
@@ -194,12 +135,22 @@ class RESGPUState:
     def __init__(self, sampler):
         states = sampler.diffusion_states
         n, v, device = states.max_num_reqs, sampler.vocab_size, states.device
-        if not 1 <= sampler.canvas_length <= 256 or v >= 2**28:
+        b = sampler.canvas_length
+        if not 1 <= b <= 256 or v >= 2**28:
             raise ValueError("GPU RES RNG requires B<=256 and vocab<2**28")
         self.seeds = torch.zeros(n, device=device, dtype=torch.int64)
         self.offsets = torch.zeros_like(self.seeds)
         self.budgets = torch.full_like(self.seeds, 2**31 - 1)
         self.stop_flags = torch.zeros(n, v, device=device, dtype=torch.bool)
+        max_tile = sampler.res_config.res_sampler_max_batch_size
+        self._shared_partials = torch.empty(
+            max_tile * b, triton.cdiv(v, TILE) * 8, device=device, dtype=torch.float32
+        )
+        self._shared_logits = (
+            torch.empty(max_tile * b, v, device=device, dtype=torch.float32)
+            if sampler.res_config.res_sampler_cudagraphs
+            else None
+        )
         self.workspaces = {}
         self.pool = torch.cuda.graph_pool_handle()
 
@@ -209,7 +160,10 @@ class RESGPUState:
         self.budgets[slot] = budget
         self.stop_flags[slot].zero_()
         if stops:
-            self.stop_flags[slot, list(stops)] = True
+            vocab = self.stop_flags.shape[1]
+            valid_stops = [s for s in stops if 0 <= s < vocab]
+            if valid_stops:
+                self.stop_flags[slot, valid_stops] = True
 
     def run(self, sampler, logits, slots, decode):
         # A fixed shared limit keeps collective shapes identical across TP ranks
@@ -302,22 +256,19 @@ class RESGPUState:
 class RESGPUWorkspace:
     def __init__(self, owner, sampler, n):
         self.owner, self.sampler = owner, sampler
-        b, v, device = (
-            sampler.canvas_length,
-            sampler.vocab_size,
-            sampler.embed_weight.device,
+        b, device = sampler.canvas_length, sampler.embed_weight.device
+        rows = n * b
+        assert rows <= owner._shared_partials.shape[0], (
+            f"Tile rows ({rows}) exceed shared partials capacity "
+            f"({owner._shared_partials.shape[0]})"
         )
         self.slots = torch.empty(n, device=device, dtype=torch.int64)
         self.decode = torch.empty_like(self.slots)
         self.noise = torch.empty(n, b, device=device, dtype=torch.int64)
         self.next_offsets = torch.empty_like(self.slots)
-        self.sample_scores = torch.empty(n * b, triton.cdiv(v, 4096), device=device)
-        self.sample_choices = torch.empty_like(self.sample_scores, dtype=torch.int64)
-        self.partials = torch.empty(n * b, triton.cdiv(v, 4096) * 8, device=device)
+        self.partials = owner._shared_partials[:rows]
         self.logits = (
-            torch.empty(n * b, v, device=device, dtype=torch.float32)
-            if sampler.res_config.res_sampler_cudagraphs
-            else None
+            owner._shared_logits[:rows] if owner._shared_logits is not None else None
         )
         cfg = sampler.res_config
         self._pos_temperature = (

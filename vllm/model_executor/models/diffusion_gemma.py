@@ -16,6 +16,7 @@ via Gemma4MultimodalEmbedder.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable, Mapping
 from types import SimpleNamespace
 from typing import Any
@@ -30,7 +31,6 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
-from vllm.triton_utils import tl, triton
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -50,6 +50,7 @@ from vllm.model_executor.models.transformers.utils import recursive_replace_line
 from vllm.model_executor.models.utils import WeightsMapper, maybe_prefix
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
@@ -658,7 +659,7 @@ def _compiled_sample_step(
     return scaled
 
 
-@torch.compile(dynamic=False, backend=current_platform.simple_compile_backend)
+@torch.compile(dynamic=True, backend=current_platform.simple_compile_backend)
 def _compiled_stock_post_step(
     # Precomputed by two-pass fused Triton logits kernel
     token_entropy: torch.Tensor,  # [num_decode, CL]
@@ -668,7 +669,6 @@ def _compiled_stock_post_step(
     # Request mapping
     decode_slots: torch.Tensor,
     decode_idx: torch.Tensor,
-    all_slots: torch.Tensor,
     valid_canvas_len: torch.Tensor,
     # State tensors (modified in-place)
     canvas: torch.Tensor,
@@ -780,7 +780,7 @@ def _compiled_stock_post_step(
         newly_converged, argmax_canvas[decode_slots], canvas[decode_slots]
     )
 
-    draft_tokens[all_slots, :CL] = canvas[all_slots]
+    draft_tokens[decode_slots, :CL] = canvas[decode_slots]
 
 
 class DiffusionGemmaRequestStates:
@@ -993,6 +993,8 @@ class DiffusionGemmaModelState(ModelState):
             stability_threshold=self.gen_config["stability_threshold"] + 1,
         )
         self._req_id_to_index: dict[str, int] = {}
+        self._sampler: DiffusionSampler | None = None
+        self._res_fa4_verified = False
 
         # Persistent buffer for per-request causal flags, updated in-place
         # so FULL CUDA graph replay sees the latest values.
@@ -1046,7 +1048,7 @@ class DiffusionGemmaModelState(ModelState):
         embed_tokens = self.model.model.embed_tokens
         shard = embed_tokens.shard_indices
         tp_group = get_tp_group()
-        return DiffusionSampler(
+        self._sampler = DiffusionSampler(
             sampler=sampler,
             diffusion_config=diffusion_config,
             vocab_size=self.model_config.get_vocab_size(),
@@ -1061,7 +1063,8 @@ class DiffusionGemmaModelState(ModelState):
             sc_vocab_end=shard.org_vocab_end_index,
             tp_size=tp_group.world_size,
             tp_group_name=tp_group.unique_name,
-        ), None
+        )
+        return self._sampler, None
 
     def apply_staged_writes(self) -> None:
         pass
@@ -1071,25 +1074,30 @@ class DiffusionGemmaModelState(ModelState):
         self.diffusion_states.add_request(req_index)
         if not new_req_data.req_id.startswith("_warmup_"):
             prompt_len = len(new_req_data.prompt_token_ids)
-            if self.res and new_req_data.sampling_params.logprobs is not None:
-                raise ValueError("RES does not yet return token logprobs")
-            if (
-                self.res
-                and prompt_len
-                + new_req_data.sampling_params.max_tokens
-                + self.diffusion_states.canvas_length
-                > self.max_model_len
-            ):
-                raise ValueError(
-                    "RES requires max_model_len >= "
-                    "prompt length + output budget + B"
-                )
+            sampling_params = new_req_data.sampling_params
+            if self.res and sampling_params is not None:
+                if sampling_params.logprobs is not None:
+                    raise ValueError("RES does not yet return token logprobs")
+                if (
+                    sampling_params.max_tokens is not None
+                    and prompt_len
+                    + sampling_params.max_tokens
+                    + self.diffusion_states.canvas_length
+                    > self.max_model_len
+                ):
+                    raise ValueError(
+                        "RES requires max_model_len >= "
+                        "prompt length + output budget + B"
+                    )
             self.diffusion_states.prompt_len[req_index].fill_(prompt_len)
 
     def remove_request(self, req_id: str) -> None:
         idx = self._req_id_to_index.pop(req_id, None)
         if idx is not None:
             self.diffusion_states.remove_request(idx)
+            sampler = getattr(self, "_sampler", None)
+            if sampler is not None:
+                sampler.remove_request(idx)
 
     def prepare_inputs_embeds(
         self,
@@ -1305,10 +1313,8 @@ class DiffusionGemmaModelState(ModelState):
             if kinds == {TritonAttentionMetadata}:
                 for idx in range(actual_num_reqs):
                     start, end = input_batch.query_start_loc_np[idx : idx + 2]
-                    local = torch.arange(
-                        int(end - start), device=slot_mappings.device
-                    )
-                    # In-place: the runner's per-layer mappings are views of this buffer.
+                    local = torch.arange(int(end - start), device=slot_mappings.device)
+                    # In-place: runner per-layer mappings are views of this buffer.
                     slot_mappings[:, start:end].masked_fill_(
                         local[None, :] >= encode_prefix[idx], -1
                     )
@@ -1319,13 +1325,12 @@ class DiffusionGemmaModelState(ModelState):
                     _fa4_r2p_prefix_causal_supported,
                 )
 
+                self._verify_res_flash_attn_v4()
                 if _fa4_r2p_prefix_causal_supported():
-                    if self._res_dc_buf.numel() < num_reqs:
-                        self._res_dc_buf = torch.zeros(
-                            max(self.max_num_reqs, num_reqs),
-                            dtype=torch.int32,
-                            device=encode_prefix.device,
-                        )
+                    assert num_reqs <= self._res_dc_buf.numel(), (
+                        f"num_reqs ({num_reqs}) exceeds pre-allocated "
+                        f"_res_dc_buf size ({self._res_dc_buf.numel()})"
+                    )
                     dc = self._res_dc_buf[:num_reqs]
                     m_act = encode_prefix[:actual_num_reqs]
                     dc[:actual_num_reqs] = torch.where(
@@ -1346,10 +1351,37 @@ class DiffusionGemmaModelState(ModelState):
                         item.mm_prefix_query_range_tensor = ranges
                         item.res_keep_window = True
             else:
-                raise ValueError(
-                    f"RES requires TRITON_ATTN or FLASH_ATTN, got {kinds}"
-                )
+                raise ValueError(f"RES requires TRITON_ATTN or FLASH_ATTN, got {kinds}")
         return metadata
+
+    def _verify_res_flash_attn_v4(self) -> None:
+        if getattr(self, "_res_fa4_verified", False):
+            return
+        from vllm.config import get_layers_from_vllm_config, set_current_vllm_config
+        from vllm.model_executor.layers.attention import Attention
+        from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
+        from vllm.v1.attention.backends.flash_attn import FlashAttentionImpl
+
+        vllm_config = getattr(self, "vllm_config", None)
+        versions: set[int | None] = set()
+        if vllm_config is not None:
+            layers = get_layers_from_vllm_config(vllm_config, Attention)
+            for layer in layers.values():
+                if isinstance(layer.impl, FlashAttentionImpl):
+                    versions.add(layer.impl.vllm_flash_attn_version)
+        if not versions:
+            if vllm_config is not None:
+                with set_current_vllm_config(vllm_config):
+                    versions.add(get_flash_attn_version(supports_fa4_hd256=True))
+            else:
+                versions.add(get_flash_attn_version(supports_fa4_hd256=True))
+        if versions != {4}:
+            raise NotImplementedError(
+                "RES on FLASH_ATTN requires FlashAttention v4 for all layers "
+                f"(got versions {sorted(str(v) for v in versions)}); "
+                "use TRITON_ATTN instead."
+            )
+        self._res_fa4_verified = True
 
     def _fill_res_query_ranges(
         self,
@@ -1416,6 +1448,8 @@ class DiffusionSampler:
         self._res_generators: dict[int, torch.Generator] = {}
         self._res_remaining: dict[int, int] = {}
         self._res_stops: dict[int, tuple[int, ...]] = {}
+        self._res_req_counter = 0
+        self._use_stock_fused = os.environ.get("VLLM_DG_FUSED_SAMPLER", "1") != "0"
         self.req_states = sampler.req_states
         self.logits_mode = sampler.logprobs_mode in ("raw_logits", "processed_logits")
         # Self-conditioning soft embed = probs @ embed_weight * normalizer,
@@ -1461,10 +1495,9 @@ class DiffusionSampler:
         # Populated after the post-sample kernel detects convergence; consumed
         # on the subsequent commit step when num_sampled=CANVAS_LEN.
         self._pending_logprobs: dict[int, LogprobsTensors] = {}
-        self._stock_rng_seeds = (
-            torch.arange(max_num_reqs, device=device, dtype=torch.int64)
-            ^ (torch.initial_seed() & 0x7FFFFFFFFFFFFFFF)
-        )
+        self._stock_rng_seeds = torch.arange(
+            max_num_reqs, device=device, dtype=torch.int64
+        ) ^ (torch.initial_seed() & 0x7FFFFFFFFFFFFFFF)
         self._stock_rng_offsets = torch.zeros(
             max_num_reqs, device=device, dtype=torch.int64
         )
@@ -1477,24 +1510,32 @@ class DiffusionSampler:
 
     def add_request(self, req_idx: int, prompt_len: int, sampling_params: Any) -> None:
         if self.res_config is not None:
-            self._res_remaining[req_idx] = sampling_params.max_tokens
+            max_tokens = (
+                sampling_params.max_tokens
+                if sampling_params.max_tokens is not None
+                else 2**31 - 1
+            )
+            self._res_remaining[req_idx] = max_tokens
             self._res_stops[req_idx] = tuple(
                 sampling_params.stop_token_ids
                 if sampling_params.ignore_eos
                 else sampling_params.all_stop_token_ids
             )
+            if sampling_params.seed is not None:
+                req_seed = sampling_params.seed
+            else:
+                self._res_req_counter += 1
+                req_seed = (
+                    torch.initial_seed() ^ (self._res_req_counter * 0x9E3779B97F4A7C15)
+                ) & ((1 << 64) - 1)
             self._res_generators[req_idx] = torch.Generator(
                 device=self.diffusion_states.device
-            ).manual_seed(
-                sampling_params.seed
-                if sampling_params.seed is not None
-                else torch.initial_seed()
-            )
+            ).manual_seed(req_seed)
             if self._res_gpu_state is not None:
                 self._res_gpu_state.add_request(
                     req_idx,
                     self._res_generators[req_idx].initial_seed(),
-                    sampling_params.max_tokens,
+                    max_tokens,
                     self._res_stops[req_idx],
                 )
         if use_penalty(sampling_params):
@@ -1506,6 +1547,12 @@ class DiffusionSampler:
         # that was aborted between its converging denoise and commit steps.
         self._pending_logprobs.pop(req_idx, None)
         self.sampling_states.add_request(req_idx, sampling_params)
+
+    def remove_request(self, req_idx: int) -> None:
+        self._res_generators.pop(req_idx, None)
+        self._res_remaining.pop(req_idx, None)
+        self._res_stops.pop(req_idx, None)
+        self._pending_logprobs.pop(req_idx, None)
 
     def apply_staged_writes(self) -> None:
         self.sampling_states.apply_staged_writes()
@@ -1556,10 +1603,7 @@ class DiffusionSampler:
                     # Profiling uses dummy slots without add_request.
                     generator=self._res_generators.get(slot),
                 )
-                if (
-                    self._res_gpu_state is not None
-                    and slot in self._res_generators
-                ):
+                if self._res_gpu_state is not None and slot in self._res_generators:
                     self._res_gpu_state.offsets[slot] = self._res_generators[
                         slot
                     ].get_offset()
@@ -1709,8 +1753,6 @@ class DiffusionSampler:
         sampled.zero_()
         num_sampled.zero_()
 
-        all_slots = input_batch.idx_mapping[:num_reqs]
-
         # Snapshot which slots are committing BEFORE the compiled step runs,
         # since it mutates is_encoder_phase (commit→False, converge→True).
         is_committing = states.is_encoder_phase[decode_slots].clone()
@@ -1722,12 +1764,8 @@ class DiffusionSampler:
         # Sample over the [num_decode * CL, vocab] logits. When logprobs are
         # not requested on CUDA, use the two-pass fused Triton logits kernel
         # (same kernel family as RES) so logits are read only twice from HBM.
-        import os
-
         use_stock_fused = (
-            max_num_logprobs < 0
-            and logits.is_cuda
-            and os.environ.get("VLLM_DG_FUSED_SAMPLER", "1") != "0"
+            max_num_logprobs < 0 and logits.is_cuda and self._use_stock_fused
         )
         group = max(num_decode, 1)
         if num_decode > 0:
@@ -1788,7 +1826,6 @@ class DiffusionSampler:
                     local_probs.view(tile_n, CL, -1),
                     tile_slots,
                     decode_idx[tile],
-                    all_slots,
                     valid_canvas_len[tile],
                     states.canvas,
                     states.argmax_canvas,
@@ -1815,6 +1852,7 @@ class DiffusionSampler:
                     tp_group_name=self.tp_group_name,
                 )
         else:
+            all_slots = input_batch.idx_mapping[:num_reqs]
             for start_req in range(0, num_decode, group):
                 end_req = min(start_req + group, num_decode)
                 tile = slice(start_req, end_req)
@@ -1914,10 +1952,14 @@ class DiffusionSampler:
 
     def _res_sample(self, logits, input_batch):
         assert self.res_config is not None
-        if self.res_config.res_sampler_impl in ("batched", "fused") and (
-            self.res_config.greedy or self._res_gpu_state is not None
-        ):
-            return self._res_sample_batched(logits, input_batch)
+        if self.res_config.res_sampler_impl in ("batched", "fused"):
+            if self.res_config.greedy or self._res_gpu_state is not None:
+                return self._res_sample_batched(logits, input_batch)
+            logger.warning_once(
+                "RES res_sampler_impl=%r with greedy=False requires "
+                "res_gpu_rng=True; falling back to eager RES sampler.",
+                self.res_config.res_sampler_impl,
+            )
         from .diffusion_gemma_res import res_step
 
         cfg = self.res_config
@@ -1972,16 +2014,21 @@ class DiffusionSampler:
             states.encode_prefix_len[slot] = result.encode_prefix_len
             states.step[slot] = result.step
             states.self_conditioning_valid[slot] = result.conditioning_valid
-            local_probs = result.conditioning_probs[
-                :, self.sc_vocab_start : self.sc_vocab_end
-            ].to(self.embed_weight.dtype)
-            soft = (
-                local_probs
-                @ self.embed_weight[: self.sc_vocab_end - self.sc_vocab_start]
-            )
-            if self.tp_size > 1:
-                soft = torch.ops.vllm.all_reduce(soft, group_name=self.tp_group_name)
-            states.self_conditioning_embeds[slot] = soft * self.normalizer
+            if m == self.canvas_length:
+                states.self_conditioning_embeds[slot] = 0
+            else:
+                local_probs = result.conditioning_probs[
+                    :, self.sc_vocab_start : self.sc_vocab_end
+                ].to(self.embed_weight.dtype)
+                soft = (
+                    local_probs
+                    @ self.embed_weight[: self.sc_vocab_end - self.sc_vocab_start]
+                )
+                if self.tp_size > 1:
+                    soft = torch.ops.vllm.all_reduce(
+                        soft, group_name=self.tp_group_name
+                    )
+                states.self_conditioning_embeds[slot] = soft * self.normalizer
             self.req_states.draft_tokens[slot, :count] = result.tokens
         return self._build_output(
             input_batch, sampled, num_sampled, counts, logits.device
@@ -2089,9 +2136,7 @@ class DiffusionSampler:
             )
             temperature = temperature.repeat_interleave(b)
         statistics = (
-            res_statistics_fused
-            if cfg.res_sampler_impl == "fused"
-            else res_statistics
+            res_statistics_fused if cfg.res_sampler_impl == "fused" else res_statistics
         )
         entropy, predicted, local_probs = statistics(
             logits,

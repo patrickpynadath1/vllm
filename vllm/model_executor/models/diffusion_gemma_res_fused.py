@@ -31,7 +31,7 @@ def _stats_tiles(
     TILES: tl.constexpr,
     BLOCK: tl.constexpr,
     SAMPLE: tl.constexpr,
-    BF16_SC: tl.constexpr,
+    SC_CAST: tl.constexpr,
 ):
     row, tile = tl.program_id(0), tl.program_id(1)
     col = tile * BLOCK + tl.arange(0, BLOCK)
@@ -45,8 +45,12 @@ def _stats_tiles(
     e = tl.where(finite, tl.exp(x - m), 0.0)
     s = tl.sum(e, 0)
     c = tl.sum(e * tl.where(finite, x - m, 0.0), 0)
-    if BF16_SC:
-        xb = x.to(tl.bfloat16).to(tl.float32)
+    if SC_CAST != 0:
+        xb = (
+            x.to(tl.bfloat16).to(tl.float32)
+            if SC_CAST == 1
+            else x.to(tl.float16).to(tl.float32)
+        )
         finite_b = inside & (xb > -float("inf"))
         mb = tl.max(xb, 0)
         sb = tl.sum(tl.where(finite_b, tl.exp(xb - mb), 0.0), 0)
@@ -94,7 +98,7 @@ def _combine(
     LseSC,
     TILES: tl.constexpr,
     TPOW: tl.constexpr,
-    BF16_SC: tl.constexpr,
+    CAST_SC: tl.constexpr,
 ):
     row = tl.program_id(0)
     t = tl.arange(0, TPOW)
@@ -107,9 +111,10 @@ def _combine(
     g = tl.load(base + 6, ok, other=-float("inf"))
     gi = tl.load(base + 7, ok, other=0.0)
     m_max = tl.max(m, 0)
-    w = tl.where(ok, tl.exp(m - m_max), 0.0)
+    has_mass = ok & (s > 0.0)
+    w = tl.where(has_mass, tl.exp(m - m_max), 0.0)
     s_sum = tl.sum(s * w, 0)
-    c_sum = tl.sum(w * (c + tl.where(ok, m - m_max, 0.0) * s), 0) / s_sum
+    c_sum = tl.sum(w * (c + tl.where(has_mass, m - m_max, 0.0) * s), 0) / s_sum
     tl.store(Entropy + row, tl.log(s_sum) - c_sum)
     best = tl.min(tl.where((m == m_max) & ok, arg, 3.0e9), 0)
     tl.store(Argmax + row, best.to(tl.int64))
@@ -117,11 +122,12 @@ def _combine(
     tl.store(
         Sample + row, tl.min(tl.where((g == g_max) & ok, gi, 3.0e9), 0).to(tl.int64)
     )
-    if BF16_SC:
+    if CAST_SC:
         mb = tl.load(base + 3, ok, other=-float("inf"))
         sb = tl.load(base + 4, ok, other=0.0)
         mb_max = tl.max(mb, 0)
-        sb_sum = tl.sum(sb * tl.where(ok, tl.exp(mb - mb_max), 0.0), 0)
+        has_mass_b = ok & (sb > 0.0)
+        sb_sum = tl.sum(sb * tl.where(has_mass_b, tl.exp(mb - mb_max), 0.0), 0)
         tl.store(LseSC + row, mb_max + tl.log(sb_sum))
     else:
         tl.store(LseSC + row, m_max + tl.log(s_sum))
@@ -137,7 +143,7 @@ def _write_probs(
     VS: tl.constexpr,
     START: tl.constexpr,
     BLOCK: tl.constexpr,
-    BF16_SC: tl.constexpr,
+    SC_CAST: tl.constexpr,
 ):
     row, tile = tl.program_id(0), tl.program_id(1)
     col = tile * BLOCK + tl.arange(0, BLOCK)
@@ -146,8 +152,10 @@ def _write_probs(
         tl.float32
     )
     scaled = x / tl.load(Temperature + row)
-    if BF16_SC:
+    if SC_CAST == 1:
         scaled = scaled.to(tl.bfloat16).to(tl.float32)
+    elif SC_CAST == 2:
+        scaled = scaled.to(tl.float16).to(tl.float32)
     p = tl.exp(scaled - tl.load(LseSC + row))
     tl.store(Probs + row.to(tl.int64) * VS + col, p.to(Probs.dtype.element_ty), inside)
 
@@ -165,8 +173,12 @@ def _sample_fused_impl(
     conditioning_dtype,
     vocab_start,
     vocab_end,
-    bf16_sc,
+    sc_cast,
 ):
+    if not logits.is_contiguous():
+        logits = logits.contiguous()
+    if not temperature.is_contiguous():
+        temperature = temperature.contiguous()
     rows, v = logits.shape
     tiles = triton.cdiv(v, TILE)
     if partials.shape[0] < rows or partials.shape[1] != tiles * 8:
@@ -187,7 +199,7 @@ def _sample_fused_impl(
         tiles,
         TILE,
         sample,
-        bf16_sc,
+        sc_cast,
         num_warps=8,
     )
     _combine[(rows,)](
@@ -198,7 +210,7 @@ def _sample_fused_impl(
         lse_sc,
         tiles,
         triton.next_power_of_2(tiles),
-        bf16_sc,
+        sc_cast != 0,
     )
     vs = vocab_end - vocab_start
     probs = torch.empty(rows, vs, device=logits.device, dtype=conditioning_dtype)
@@ -211,7 +223,7 @@ def _sample_fused_impl(
         vs,
         vocab_start,
         TILE,
-        bf16_sc,
+        sc_cast,
         num_warps=8,
     )
     return entropy, argmax, drawn if sample else argmax, probs
@@ -231,7 +243,18 @@ def res_sample_fused(
     vocab_start,
     vocab_end,
 ):
-    """RES fused sampler: bf16-cast self-conditioning softmax matching HF oracle."""
+    """RES fused sampler: embedding-dtype-cast self-conditioning softmax."""
+    if conditioning_dtype == torch.bfloat16:
+        sc_cast = 1
+    elif conditioning_dtype == torch.float16:
+        sc_cast = 2
+    elif conditioning_dtype == torch.float32:
+        sc_cast = 0
+    else:
+        raise ValueError(
+            "Unsupported conditioning_dtype for fused RES sampler: "
+            f"{conditioning_dtype}"
+        )
     return _sample_fused_impl(
         logits,
         temperature,
@@ -244,7 +267,7 @@ def res_sample_fused(
         conditioning_dtype=conditioning_dtype,
         vocab_start=vocab_start,
         vocab_end=vocab_end,
-        bf16_sc=True,
+        sc_cast=sc_cast,
     )
 
 
@@ -275,5 +298,5 @@ def stock_sample_fused(
         conditioning_dtype=conditioning_dtype,
         vocab_start=vocab_start,
         vocab_end=vocab_end,
-        bf16_sc=False,
+        sc_cast=0,
     )

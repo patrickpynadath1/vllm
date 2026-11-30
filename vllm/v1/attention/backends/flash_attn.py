@@ -87,12 +87,18 @@ def _fa4_local_mask_mod_supported() -> bool:
     and therefore silently drops ``mask_mod`` on sliding-window layers.
     """
     cap = current_platform.get_device_capability()
-    if cap is None or cap.major != 9:
-        return True
+    if cap is None:
+        return False
     import importlib.util
     from pathlib import Path
 
-    spec = importlib.util.find_spec("vllm.vllm_flash_attn.cute.flash_fwd_sm90")
+    if cap.major == 9:
+        mod = "vllm.vllm_flash_attn.cute.flash_fwd_sm90"
+    elif cap.major >= 10:
+        mod = "vllm.vllm_flash_attn.cute.flash_fwd_sm100"
+    else:
+        return False
+    spec = importlib.util.find_spec(mod)
     if spec is None or not spec.origin:
         return False
     src = Path(spec.origin).read_text()
@@ -112,9 +118,11 @@ def _fa4_r2p_prefix_causal_supported() -> bool:
     fwd_spec = importlib.util.find_spec("vllm.vllm_flash_attn.cute.flash_fwd_sm90")
     if not mask_spec or not mask_spec.origin or not fwd_spec or not fwd_spec.origin:
         return False
+    fwd_src = Path(fwd_spec.origin).read_text()
     return (
         "self.dynamic_causal - 2" in Path(mask_spec.origin).read_text()
-        and "if psc != 1:" in Path(fwd_spec.origin).read_text()
+        and "if psc_producer != 1:" in fwd_src
+        and "if psc != 1:" in fwd_src
     )
 
 
@@ -570,6 +578,17 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                 [self.rswa_window], dtype=torch.int32, device=self.device
             )
 
+        # Persistent int32 buffer for per-request causal flags so CUDA graph
+        # capture and replay always read a stable device address.
+        max_causal_reqs = max(
+            vllm_config.scheduler_config.max_num_seqs,
+            self.max_cudagraph_size or 0,
+            1024,
+        )
+        self._causal_i32 = torch.zeros(
+            max_causal_reqs, dtype=torch.int32, device=self.device
+        )
+
         # mm_prefix: persistent staging + device buffers owned by this builder,
         # sized by scheduled query tokens so build() never allocates.
         self.mm_prefix_query_ranges_cpu: torch.Tensor | None = None
@@ -761,12 +780,11 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         scheduler_metadata = self._store_scheduler_metadata(scheduler_metadata)
 
         if isinstance(causal, torch.Tensor) and causal.dtype != torch.int32:
-            buf = getattr(self, "_causal_i32", None)
-            if buf is None or buf.numel() < causal.numel():
-                buf = torch.zeros(
-                    max(causal.numel(), 1024), dtype=torch.int32, device=causal.device
-                )
-                self._causal_i32 = buf
+            buf = self._causal_i32
+            assert causal.numel() <= buf.numel(), (
+                f"causal tensor size {causal.numel()} exceeds pre-allocated "
+                f"_causal_i32 buffer ({buf.numel()})"
+            )
             buf[: causal.numel()].copy_(causal)
             causal = buf[: causal.numel()]
 
@@ -1131,6 +1149,12 @@ class FlashAttentionImpl(AttentionImpl):
                 )
 
                 mm_prefix_query_ranges = attn_metadata.mm_prefix_query_range_tensor
+                if attn_metadata.res_keep_window and self.vllm_flash_attn_version != 4:
+                    raise NotImplementedError(
+                        "RES on FLASH_ATTN requires FlashAttention v4 "
+                        f"(got FA{self.vllm_flash_attn_version}); "
+                        "use TRITON_ATTN instead."
+                    )
                 mm_mask_mod = None
                 mm_aux = None
                 if (

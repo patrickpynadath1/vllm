@@ -9,9 +9,7 @@ PyTorch generator consumption. No data-dependent host reads occur here.
 import torch
 
 
-def res_statistics(
-    logits, temperature, *, conditioning_dtype, vocab_start, vocab_end
-):
+def res_statistics(logits, temperature, *, conditioning_dtype, vocab_start, vocab_end):
     scaled = logits.float() / temperature[:, None]
     # The eager entry point retains reduction/cast arithmetic. The optional
     # fused entry point below can change full-checkpoint trajectories. This is the exact

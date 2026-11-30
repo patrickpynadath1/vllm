@@ -662,8 +662,16 @@ class TritonAttentionImpl(AttentionImpl):
             softmax_scale=self.scale,
             causal=attn_metadata.causal,
             encode_prefix_len=attn_metadata.encode_prefix_len,
-            current_key=key[:num_actual_tokens],
-            current_value=value[:num_actual_tokens],
+            current_key=(
+                key[:num_actual_tokens]
+                if attn_metadata.encode_prefix_len is not None
+                else None
+            ),
+            current_value=(
+                value[:num_actual_tokens]
+                if attn_metadata.encode_prefix_len is not None
+                else None
+            ),
             alibi_slopes=self.alibi_slopes,
             use_alibi_sqrt=self.use_alibi_sqrt,
             window_size=self.sliding_window,

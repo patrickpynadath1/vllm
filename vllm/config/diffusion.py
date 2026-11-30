@@ -34,7 +34,9 @@ class DiffusionConfig:
     t_max: float = Field(default=0.8, gt=0)
     """Maximum RES sampling temperature."""
     res_temperature_schedule: Literal["position", "temporal"] = "position"
-    """RES canvas temperature: t_min at the first slot, t_max at the last."""
+    """RES canvas temperature schedule: 'position' linearly interpolates from
+    t_min at the first canvas slot to t_max at the last; 'temporal' decays
+    across denoising steps from t_max to t_min over max_denoising_steps."""
     commit_argmax: bool = False
     """Finalize each selected rolling prefix with argmax; canvas updates may sample."""
     greedy: bool = True
