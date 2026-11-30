@@ -5,7 +5,7 @@ Implementation of **RES (Rolling Entropy Sampler)** from
 on top of vLLM v0.29.0 (base commit `98dff2a81d747d1dba01a47f939f48c3526d4206`).
 
 Evaluation harness, parity/unit tests, and reproduction scripts live in
-[dllm_sampler_evals/experiments/vllm_rolling](https://github.com/patrickpynadath1/dllm_sampler_evals/tree/main/experiments/vllm_rolling).
+[dllm_sampler_evals/experiments/vllm_rolling](https://github.com/patrickpynadath1/dllm_sampler_evals/tree/res/experiments/vllm_rolling).
 
 ---
 
